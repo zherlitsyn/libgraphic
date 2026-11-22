@@ -1242,6 +1242,438 @@ void graphic_image_rotate_ccw(graphic_image_t *image)
 }
 
 /* ------------------------------------------------------------------ */
+/* filters                                                            */
+/* ------------------------------------------------------------------ */
+
+void graphic_image_color_tint(graphic_image_t *image, graphic_color_t color)
+{
+    if (!image_usable(image))
+        return;
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            graphic_color_t pixel = image_pixel_read(image, x, y);
+
+            image_pixel_write(image, x, y, graphic_color_tint(pixel, color));
+        }
+    }
+}
+
+void graphic_image_color_invert(graphic_image_t *image)
+{
+    if (!image_usable(image))
+        return;
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            graphic_color_t color = image_pixel_read(image, x, y);
+
+            color.r = (uint8_t)(255 - color.r);
+            color.g = (uint8_t)(255 - color.g);
+            color.b = (uint8_t)(255 - color.b);
+
+            image_pixel_write(image, x, y, color);
+        }
+    }
+}
+
+void graphic_image_color_grayscale(graphic_image_t *image)
+{
+    if (!image_usable(image))
+        return;
+
+    /* the grayscale writer already applies the luminance weights */
+    graphic_image_format(image, GRAPHIC_PIXEL_UNCOMPRESSED_GRAYSCALE);
+}
+
+void graphic_image_color_contrast(graphic_image_t *image, float contrast)
+{
+    if (!image_usable(image))
+        return;
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            graphic_color_t pixel = image_pixel_read(image, x, y);
+
+            image_pixel_write(image,
+                              x,
+                              y,
+                              graphic_color_contrast(pixel, contrast / 100.0f));
+        }
+    }
+}
+
+void graphic_image_color_brightness(graphic_image_t *image, int brightness)
+{
+    if (!image_usable(image))
+        return;
+
+    if (brightness < -255)
+        brightness = -255;
+    if (brightness > 255)
+        brightness = 255;
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            graphic_color_t color = image_pixel_read(image, x, y);
+
+            int             red   = (int)color.r + brightness;
+            int             green = (int)color.g + brightness;
+            int             blue  = (int)color.b + brightness;
+
+            color.r = (uint8_t)((red   < 0) ? 0 : ((red   > 255) ? 255 : red));
+            color.g = (uint8_t)((green < 0) ? 0 : ((green > 255) ? 255 : green));
+            color.b = (uint8_t)((blue  < 0) ? 0 : ((blue  > 255) ? 255 : blue));
+
+            image_pixel_write(image, x, y, color);
+        }
+    }
+}
+
+void graphic_image_color_replace(graphic_image_t *image,
+                                 graphic_color_t  color,
+                                 graphic_color_t  replace)
+{
+    if (!image_usable(image))
+        return;
+
+    for (int y = 0; y < image->height; y++)
+        for (int x = 0; x < image->width; x++)
+            if (graphic_color_is_equal(image_pixel_read(image, x, y), color))
+                image_pixel_write(image, x, y, replace);
+}
+
+/*
+ * Three box blurs in a row approximate a Gaussian closely enough that
+ * the difference is invisible, and cost a fraction of a true kernel.
+ */
+static void box_blur_pass(graphic_image_t *image, int radius)
+{
+    graphic_image_t result = image_blank(image->width, image->height);
+
+    if (result.data == NULL)
+        return;
+
+    graphic_image_format(&result, image->format);
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            int   count  = 0;
+
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    int             sx = x + dx;
+                    int             sy = y + dy;
+                    graphic_color_t sample;
+
+                    if (sx < 0 ||
+                        sy < 0 ||
+                        sx >= image->width ||
+                        sy >= image->height)
+                        continue;
+
+                    sample  = image_pixel_read(image, sx, sy);
+                    sum[0] += (float)sample.r;
+                    sum[1] += (float)sample.g;
+                    sum[2] += (float)sample.b;
+                    sum[3] += (float)sample.a;
+                    count++;
+                }
+            }
+
+            if (count == 0)
+                continue;
+
+            graphic_color_t color;
+            color.r = (uint8_t)(sum[0] / (float)count);
+            color.g = (uint8_t)(sum[1] / (float)count);
+            color.b = (uint8_t)(sum[2] / (float)count);
+            color.a = (uint8_t)(sum[3] / (float)count);
+
+            image_pixel_write(&result, x, y, color);
+        }
+    }
+
+    image_replace(image, result);
+}
+
+void graphic_image_blur_gaussian(graphic_image_t *image, int blur_size)
+{
+    if (!image_usable(image) || blur_size <= 0)
+        return;
+
+    for (int pass = 0; pass < 3; pass++)
+        box_blur_pass(image, blur_size);
+}
+
+/*
+ * kernel_size is the number of weights, so it must be a perfect
+ * square: 9 for a 3x3, 25 for a 5x5. The result is normalised by the
+ * sum of the weights, so an unnormalised kernel still behaves.
+ */
+void graphic_image_kernel_convolution(graphic_image_t *image,
+                                      const float     *kernel,
+                                      int              kernel_size)
+{
+    if (!image_usable(image) || kernel == NULL || kernel_size <= 0)
+        return;
+
+    int side = (int)(sqrtf((float)kernel_size) + 0.5f);
+    if (side * side != kernel_size || side % 2 == 0)
+        return;
+
+    int   half       = side / 2;
+    float weight_sum = 0.0f;
+
+    for (int i = 0; i < kernel_size; i++)
+        weight_sum += kernel[i];
+
+    if (fabsf(weight_sum) < MATH_EPSILON)
+        weight_sum = 1.0f;
+
+    graphic_image_t result = image_blank(image->width, image->height);
+    if (result.data == NULL)
+        return;
+
+    graphic_image_format(&result, image->format);
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            float           sum[3] = { 0.0f, 0.0f, 0.0f };
+            graphic_color_t center = image_pixel_read(image, x, y);
+            
+            for (int dy = -half; dy <= half; dy++) {
+                for (int dx = -half; dx <= half; dx++) {
+                    int             sx = x + dx;
+                    int             sy = y + dy;
+                    float weight = kernel[(dy + half) * side + (dx + half)];
+                    graphic_color_t sample;
+
+                    /*
+                     * Clamp to edge, so a border pixel
+                     * does not darken.
+                     */
+                    if (sx < 0)
+                        sx = 0;
+                    if (sy < 0)
+                        sy = 0;
+                    if (sx >= image->width)
+                        sx = image->width - 1;
+                    if (sy >= image->height)
+                        sy = image->height - 1;
+
+                    sample  = image_pixel_read(image, sx, sy);
+                    sum[0] += (float)sample.r * weight;
+                    sum[1] += (float)sample.g * weight;
+                    sum[2] += (float)sample.b * weight;
+                }
+            }
+
+            for (int i = 0; i < 3; i++) {
+                sum[i] /= weight_sum;
+                if (sum[i] < 0.0f)
+                    sum[i] = 0.0f;
+                if (sum[i] > 255.0f)
+                    sum[i] = 255.0f;
+            }
+
+            graphic_color_t color;
+            color.r = (uint8_t)sum[0];
+            color.g = (uint8_t)sum[1];
+            color.b = (uint8_t)sum[2];
+            color.a = center.a; /* alpha is left alone */
+
+            image_pixel_write(&result, x, y, color);
+        }
+    }
+
+    image_replace(image, result);
+}
+
+/* Floyd-Steinberg error diffusion down to the requested bit depths */
+void graphic_image_dither(graphic_image_t *image,
+                          int              r_bpp,
+                          int              g_bpp,
+                          int              b_bpp,
+                          int              a_bpp)
+{
+    if (!image_usable(image))
+        return;
+
+    if (r_bpp <= 0 ||
+        r_bpp >  8 ||
+        g_bpp <= 0 ||
+        g_bpp >  8 ||
+        b_bpp <= 0 ||
+        b_bpp >  8 ||
+        a_bpp <  0 ||
+        a_bpp >  8)
+        return;
+
+    for (int y = 0; y < image->height; y++) {
+        for (int x = 0; x < image->width; x++) {
+            graphic_color_t old_color = image_pixel_read(image, x, y);
+
+            int levels[3];
+            levels[0] = (1 << r_bpp) - 1;
+            levels[1] = (1 << g_bpp) - 1;
+            levels[2] = (1 << b_bpp) - 1;
+
+            int old_channel[3];
+            old_channel[0] = old_color.r;
+            old_channel[1] = old_color.g;
+            old_channel[2] = old_color.b;
+
+            int new_channel[3];
+            int error[3];
+
+            for (int channel = 0; channel < 3; channel++) {
+                int quantised = (old_channel[channel] *
+                                 levels[channel] + 127) / 255;
+
+                new_channel[channel] = quantised * 255 / levels[channel];
+                error[channel] = old_channel[channel] - new_channel[channel];
+            }
+
+            graphic_color_t new_color;
+            new_color.r = (uint8_t)new_channel[0];
+            new_color.g = (uint8_t)new_channel[1];
+            new_color.b = (uint8_t)new_channel[2];
+
+            /*
+             * Alpha is quantised but not diffused:
+             * spreading its error would turn the edge of
+             * a one bit mask into noise.
+             */
+            if (a_bpp == 0) {
+                new_color.a = 255;
+            } else {
+                int alpha_levels = (1 << a_bpp) - 1;
+                int alpha = ((int)old_color.a * alpha_levels + 127) / 255;
+
+                new_color.a = (uint8_t)(alpha * 255 / alpha_levels);
+            }
+
+            image_pixel_write(image, x, y, new_color);
+
+            /* push the error to the neighbours not yet visited */
+            static const int weights[4][3] = {
+                { 1, 0, 7 }, { -1, 1, 3 },
+                { 0, 1, 5 }, {  1, 1, 1 },
+            };
+
+            for (int i = 0; i < 4; i++) {
+                int nx = x + weights[i][0];
+                int ny = y + weights[i][1];
+
+                if (nx <  0            ||
+                    ny <  0            ||
+                    nx >= image->width ||
+                    ny >= image->height)
+                    continue;
+
+                graphic_color_t neighbour = image_pixel_read(image, nx, ny);
+
+                int value[3];
+                value[0]  = neighbour.r;
+                value[1]  = neighbour.g;
+                value[2]  = neighbour.b;
+
+                for (int c = 0; c < 3; c++) {
+                    int updated = value[c] + error[c] * weights[i][2] / 16;
+
+                    if (updated < 0)
+                        updated = 0;
+                    if (updated > 255)
+                        updated = 255;
+
+                    value[c] = updated;
+                }
+
+                neighbour.r = (uint8_t)value[0];
+                neighbour.g = (uint8_t)value[1];
+                neighbour.b = (uint8_t)value[2];
+
+                image_pixel_write(image, nx, ny, neighbour);
+            }
+        }
+    }
+}
+
+/*
+ * The mip chain is appended to the same allocation, each level half
+ * the size of the one before, which is the layout a texture upload
+ * wants to walk in one pass.
+ */
+void graphic_image_mipmaps(graphic_image_t *image)
+{
+    if (!image_usable(image))
+        return;
+
+    int levels = 1;
+    int width  = image->width;
+    int height = image->height;
+    int total  = graphic_pixel_data_size_get(width, height, image->format);
+
+    while (width > 1 || height > 1) {
+        width  /= 2;
+        height /= 2;
+        if (width < 1)
+            width = 1;
+        if (height < 1)
+            height = 1;
+
+        total += graphic_pixel_data_size_get(width, height, image->format);
+        levels++;
+    }
+
+    if (levels == image->mipmaps)
+        return;
+
+    uint8_t *data = (uint8_t *)malloc((size_t)total);
+    if (data == NULL)
+        return;
+
+    int offset = graphic_pixel_data_size_get(image->width,
+                                             image->height,
+                                             image->format);
+    memcpy(data, image->data, (size_t)offset);
+
+    graphic_image_t previous;
+    previous         = *image;
+    previous.mipmaps = 1;
+    previous         = graphic_image_copy(previous);
+    if (previous.data == NULL) {
+        free(data);
+        return;
+    }
+
+    width  = image->width;
+    height = image->height;
+
+    for (int level = 1; level < levels; level++) {
+        width  /= 2;
+        height /= 2;
+        if (width < 1)
+            width = 1;
+        if (height < 1)
+            height = 1;
+
+        graphic_image_resize(&previous, width, height);
+        int size = graphic_pixel_data_size_get(width, height, image->format);
+        memcpy(data + offset, previous.data, (size_t)size);
+        offset += size;
+    }
+
+    graphic_image_free(previous);
+
+    free(image->data);
+    image->data    = data;
+    image->mipmaps = levels;
+}
+
+/* ------------------------------------------------------------------ */
 /* drawing into an image                                              */
 /* ------------------------------------------------------------------ */
 

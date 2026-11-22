@@ -140,60 +140,92 @@ void             graphic_image_palette_free     (graphic_color_t *colors);
 /* reallocating its pixels as needed.                                 */
 /* ------------------------------------------------------------------ */
 
-graphic_image_t graphic_image_copy              (graphic_image_t image);
+graphic_image_t graphic_image_copy               (graphic_image_t image);
 
-graphic_image_t graphic_image_from_image        (graphic_image_t image,
-                                                 rect_t          rectangle);
+graphic_image_t graphic_image_from_image         (graphic_image_t image,
+                                                  rect_t          rectangle);
 
-graphic_image_t graphic_image_from_channel      (graphic_image_t image,
-                                                 int             channel);
+graphic_image_t graphic_image_from_channel       (graphic_image_t image,
+                                                  int             channel);
 
-void            graphic_image_format            (graphic_image_t *image,
-                                                 int              new_format);
+void            graphic_image_format             (graphic_image_t *image,
+                                                  int              new_format);
 
-void            graphic_image_to_pot            (graphic_image_t *image,
-                                                 graphic_color_t  fill);
+void            graphic_image_to_pot             (graphic_image_t *image,
+                                                  graphic_color_t  fill);
 
-void            graphic_image_crop              (graphic_image_t *image,
-                                                 rect_t           crop);
+void            graphic_image_crop               (graphic_image_t *image,
+                                                  rect_t           crop);
 
-void            graphic_image_alpha_crop        (graphic_image_t *image,
-                                                 float            threshold);
+void            graphic_image_alpha_crop         (graphic_image_t *image,
+                                                  float            threshold);
 
-void            graphic_image_alpha_clear       (graphic_image_t *image,
-                                                 graphic_color_t  color,
-                                                 float            threshold);
+void            graphic_image_alpha_clear        (graphic_image_t *image,
+                                                  graphic_color_t  color,
+                                                  float            threshold);
 
-void            graphic_image_alpha_mask        (graphic_image_t *image,
-                                                 graphic_image_t  alpha_mask);
+void            graphic_image_alpha_mask         (graphic_image_t *image,
+                                                  graphic_image_t  alpha_mask);
 
-void            graphic_image_alpha_premultiply (graphic_image_t *image);
+void            graphic_image_alpha_premultiply  (graphic_image_t *image);
 
-void            graphic_image_resize            (graphic_image_t *image,
-                                                 int              new_width,
-                                                 int              new_height);
+void            graphic_image_blur_gaussian      (graphic_image_t *image,
+                                                  int              blur_size);
 
-void            graphic_image_resize_nn         (graphic_image_t *image,
-                                                 int              new_width,
-                                                 int              new_height);
+void            graphic_image_kernel_convolution (graphic_image_t *image,
+                                                  const float     *kernel,
+                                                  int              kernel_size);
 
-void            graphic_image_resize_canvas     (graphic_image_t *image,
-                                                 int              new_width,
-                                                 int              new_height,
-                                                 int              offset_x,
-                                                 int              offset_y,
-                                                 graphic_color_t  fill);
+void            graphic_image_resize             (graphic_image_t *image,
+                                                  int              new_width,
+                                                  int              new_height);
 
-void            graphic_image_flip_vertical     (graphic_image_t *image);
+void            graphic_image_resize_nn          (graphic_image_t *image,
+                                                  int              new_width,
+                                                  int              new_height);
 
-void            graphic_image_flip_horizontal   (graphic_image_t *image);
+void            graphic_image_resize_canvas      (graphic_image_t *image,
+                                                  int              new_width,
+                                                  int              new_height,
+                                                  int              offset_x,
+                                                  int              offset_y,
+                                                  graphic_color_t  fill);
 
-void            graphic_image_rotate            (graphic_image_t *image,
-                                                 int              degrees);
+void            graphic_image_mipmaps            (graphic_image_t *image);
 
-void            graphic_image_rotate_cw         (graphic_image_t *image);
+void            graphic_image_dither             (graphic_image_t *image,
+                                                  int              r_bpp,
+                                                  int              g_bpp,
+                                                  int              b_bpp,
+                                                  int              a_bpp);
 
-void            graphic_image_rotate_ccw        (graphic_image_t *image);
+void            graphic_image_flip_vertical      (graphic_image_t *image);
+
+void            graphic_image_flip_horizontal    (graphic_image_t *image);
+
+void            graphic_image_rotate             (graphic_image_t *image,
+                                                  int              degrees);
+
+void            graphic_image_rotate_cw          (graphic_image_t *image);
+
+void            graphic_image_rotate_ccw         (graphic_image_t *image);
+
+void            graphic_image_color_tint         (graphic_image_t *image,
+                                                  graphic_color_t  color);
+
+void            graphic_image_color_invert       (graphic_image_t *image);
+
+void            graphic_image_color_grayscale    (graphic_image_t *image);
+
+void            graphic_image_color_contrast     (graphic_image_t *image,
+                                                  float            contrast);
+
+void            graphic_image_color_brightness   (graphic_image_t *image,
+                                                  int              brightness);
+
+void            graphic_image_color_replace      (graphic_image_t *image,
+                                                  graphic_color_t  color,
+                                                  graphic_color_t  replace);
 
 /* ------------------------------------------------------------------ */
 /* drawing into an image                                              */
