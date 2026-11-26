@@ -235,33 +235,114 @@ void            graphic_image_color_replace      (graphic_image_t *image,
 /* image that will later become a texture.                            */
 /* ------------------------------------------------------------------ */
 
-void graphic_image_clear_background   (graphic_image_t *destination,
-                                       graphic_color_t  color);
+void graphic_image_clear_background     (graphic_image_t *destination,
+                                         graphic_color_t  color);
 
-void graphic_image_draw_pixel         (graphic_image_t *destination,
-                                       int              x,
-                                       int              y,
-                                       graphic_color_t  color);
+void graphic_image_draw_pixel           (graphic_image_t *destination,
+                                         int              x,
+                                         int              y,
+                                         graphic_color_t  color);
 
-void graphic_image_draw_pixel_v       (graphic_image_t *destination,
-                                       vec2_t           position,
-                                       graphic_color_t  color);
+void graphic_image_draw_pixel_v         (graphic_image_t *destination,
+                                         vec2_t           position,
+                                         graphic_color_t  color);
 
-void graphic_image_draw_rectangle     (graphic_image_t *destination,
-                                       int              x,
-                                       int              y,
-                                       int              width,
-                                       int              height,
-                                       graphic_color_t  color);
+void graphic_image_draw_line            (graphic_image_t *destination,
+                                         int              start_x,
+                                         int              start_y,
+                                         int              end_x,
+                                         int              end_y,
+                                         graphic_color_t  color);
 
-void graphic_image_draw_rectangle_v   (graphic_image_t *destination,
-                                       vec2_t           position,
-                                       vec2_t           size,
-                                       graphic_color_t  color);
+void graphic_image_draw_line_v          (graphic_image_t *destination,
+                                         vec2_t           start,
+                                         vec2_t           end,
+                                         graphic_color_t  color);
 
-void graphic_image_draw_rectangle_rec (graphic_image_t *destination,
-                                       rect_t           rectangle,
-                                       graphic_color_t  color);
+void graphic_image_draw_line_ex         (graphic_image_t *destination,
+                                         vec2_t           start,
+                                         vec2_t           end,
+                                         int              thick,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_circle          (graphic_image_t *destination,
+                                         int              center_x,
+                                         int              center_y,
+                                         int              radius,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_circle_v        (graphic_image_t *destination,
+                                         vec2_t           center,
+                                         int              radius,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_circle_lines    (graphic_image_t *destination,
+                                         int              center_x,
+                                         int              center_y,
+                                         int              radius,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_circle_lines_v  (graphic_image_t *destination,
+                                         vec2_t           center,
+                                         int              radius,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_rectangle       (graphic_image_t *destination,
+                                         int              x,
+                                         int              y,
+                                         int              width,
+                                         int              height,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_rectangle_v     (graphic_image_t *destination,
+                                         vec2_t           position,
+                                         vec2_t           size,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_rectangle_rec   (graphic_image_t *destination,
+                                         rect_t           rectangle,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_rectangle_lines (graphic_image_t *destination,
+                                         rect_t           rectangle,
+                                         int              thick,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_triangle        (graphic_image_t *destination,
+                                         vec2_t           v1,
+                                         vec2_t           v2,
+                                         vec2_t           v3,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_triangle_ex     (graphic_image_t *destination,
+                                         vec2_t           v1,
+                                         vec2_t           v2,
+                                         vec2_t           v3,
+                                         graphic_color_t  c1,
+                                         graphic_color_t  c2,
+                                         graphic_color_t  c3);
+
+void graphic_image_draw_triangle_lines  (graphic_image_t *destination,
+                                         vec2_t           v1,
+                                         vec2_t           v2,
+                                         vec2_t           v3,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_triangle_fan    (graphic_image_t *destination,
+                                         const vec2_t    *points,
+                                         int              point_count,
+                                         graphic_color_t  color);
+
+void graphic_image_draw_triangle_strip  (graphic_image_t *destination,
+                                         const vec2_t    *points,
+                                         int              point_count,
+                                         graphic_color_t  color);
+
+void graphic_image_draw                 (graphic_image_t *destination,
+                                         graphic_image_t  source,
+                                         rect_t           source_rectangle,
+                                         rect_t           destination_rectangle,
+                                         graphic_color_t  tint);
 
 #ifdef __cplusplus
 }

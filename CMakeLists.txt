@@ -214,6 +214,18 @@ endif()
 # --------------------------------------------------------------------
 
 if(GRAPHIC_BUILD_EXAMPLES)
+    # the image example needs no window, so it is linked against the
+    # two source files it actually uses rather than the whole library
+    add_executable(image examples/image.c src/graphic_image.c
+        src/graphic_color.c)
+    target_include_directories(image PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(MATH_LIBRARY)
+        target_link_libraries(image PRIVATE ${MATH_LIBRARY})
+    endif()
+    set_target_properties(image PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
     foreach(example window cube input camera2d shapes)
         add_executable(${example} examples/${example}.c)
         target_link_libraries(${example} PRIVATE graphic)

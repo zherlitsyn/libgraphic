@@ -1713,6 +1713,179 @@ void graphic_image_draw_pixel_v(graphic_image_t *destination,
                              color);
 }
 
+/* Bresenham, so the line is drawn with integer arithmetic only */
+void graphic_image_draw_line(graphic_image_t *destination,
+                             int              start_x,
+                             int              start_y,
+                             int              end_x,
+                             int              end_y,
+                             graphic_color_t  color)
+{
+    if (!image_usable(destination))
+        return;
+
+    int dx     = abs(end_x - start_x);
+    int dy     = -abs(end_y - start_y);
+    int step_x = (start_x < end_x) ? 1 : -1;
+    int step_y = (start_y < end_y) ? 1 : -1;
+    int error  = dx + dy;
+    int twice;
+
+    for (;;) {
+        image_pixel_write(destination, start_x, start_y, color);
+
+        if (start_x == end_x && start_y == end_y)
+            break;
+
+        /*
+         * Both tests look at the error from before the step.
+         * Recomputed after the x step, it made shallow lines
+         * climb a pixel early, and could stop a line at the
+         * end row a pixel short of its end.
+         */
+        twice = error * 2;
+
+        if (twice >= dy) {
+            if (start_x == end_x)
+                break;
+
+            error   += dy;
+            start_x += step_x;
+        }
+
+        if (twice <= dx) {
+            if (start_y == end_y)
+                break;
+
+            error   += dx;
+            start_y += step_y;
+        }
+    }
+}
+
+void graphic_image_draw_line_v(graphic_image_t *destination,
+                               vec2_t           start,
+                               vec2_t           end,
+                               graphic_color_t  color)
+{
+    graphic_image_draw_line(destination,
+                            (int)start.x,
+                            (int)start.y,
+                            (int)end.x,
+                            (int)end.y,
+                            color);
+}
+
+/* a thick line is a stack of thin ones, offset along the normal */
+void graphic_image_draw_line_ex(graphic_image_t *destination,
+                                vec2_t           start,
+                                vec2_t           end,
+                                int              thick,
+                                graphic_color_t  color)
+{
+    if (!image_usable(destination) || thick <= 0)
+        return;
+
+    float dx     = end.x - start.x;
+    float dy     = end.y - start.y;
+    float length = sqrtf(dx * dx + dy * dy);
+
+    if (thick == 1 || length < MATH_EPSILON) {
+        graphic_image_draw_line_v(destination, start, end, color);
+        return;
+    }
+
+    float nx = -dy / length;
+    float ny = dx / length;
+
+    for (int i = 0; i < thick; i++) {
+        float  offset = (float)i - (float)(thick - 1) / 2.0f;
+        vec2_t a      = { start.x + nx * offset, start.y + ny * offset };
+        vec2_t b      = {   end.x + nx * offset,   end.y + ny * offset };
+
+        graphic_image_draw_line_v(destination, a, b, color);
+    }
+}
+
+void graphic_image_draw_circle(graphic_image_t *destination,
+                               int              center_x,
+                               int              center_y,
+                               int              radius,
+                               graphic_color_t  color)
+{
+    if (!image_usable(destination) || radius <= 0)
+        return;
+
+    /* scanline fill: every pixel within the radius, tested squared */
+    for (int y = -radius; y <= radius; y++)
+        for (int x = -radius; x <= radius; x++)
+            if (x * x + y * y <= radius * radius)
+                image_pixel_write(destination,
+                                  center_x + x,
+                                  center_y + y,
+                                  color);
+}
+
+void graphic_image_draw_circle_v(graphic_image_t *destination,
+                                 vec2_t           center,
+                                 int              radius,
+                                 graphic_color_t  color)
+{
+    graphic_image_draw_circle(destination,
+                              (int)center.x,
+                              (int)center.y,
+                              radius,
+                              color);
+}
+
+/* midpoint circle, eight symmetric points per step */
+void graphic_image_draw_circle_lines(graphic_image_t *destination,
+                                     int              center_x,
+                                     int              center_y,
+                                     int              radius,
+                                     graphic_color_t  color)
+{
+    if (!image_usable(destination) || radius <= 0)
+        return;
+
+    int x        = 0;
+    int y        = radius;
+    int decision = 3 - 2 * radius;
+
+    while (y >= x) {
+        image_pixel_write(destination, center_x + x, center_y + y, color);
+        image_pixel_write(destination, center_x - x, center_y + y, color);
+        image_pixel_write(destination, center_x + x, center_y - y, color);
+        image_pixel_write(destination, center_x - x, center_y - y, color);
+        image_pixel_write(destination, center_x + y, center_y + x, color);
+        image_pixel_write(destination, center_x - y, center_y + x, color);
+        image_pixel_write(destination, center_x + y, center_y - x, color);
+        image_pixel_write(destination, center_x - y, center_y - x, color);
+
+        /* the update uses x and y from before this step */
+        if (decision > 0) {
+            decision += 4 * (x - y) + 10;
+            y--;
+        } else {
+            decision += 4 * x + 6;
+        }
+
+        x++;
+    }
+}
+
+void graphic_image_draw_circle_lines_v(graphic_image_t *destination,
+                                       vec2_t           center,
+                                       int              radius,
+                                       graphic_color_t  color)
+{
+    graphic_image_draw_circle_lines(destination,
+                                    (int)center.x,
+                                    (int)center.y,
+                                    radius,
+                                    color);
+}
+
 void graphic_image_draw_rectangle_rec(graphic_image_t *destination,
                                       rect_t           rectangle,
                                       graphic_color_t  color)
@@ -1759,6 +1932,249 @@ void graphic_image_draw_rectangle_v(graphic_image_t *destination,
     rect_t rectangle = { position.x, position.y, size.x, size.y };
 
     graphic_image_draw_rectangle_rec(destination, rectangle, color);
+}
+
+void graphic_image_draw_rectangle_lines(graphic_image_t *destination,
+                                        rect_t           rectangle,
+                                        int              thick,
+                                        graphic_color_t  color)
+{
+    if (!image_usable(destination) || thick <= 0)
+        return;
+
+    rect_t bar;
+    bar = (rect_t){ rectangle.x, rectangle.y, rectangle.width, (float)thick };
+    graphic_image_draw_rectangle_rec(destination, bar, color);
+
+    bar = (rect_t){ rectangle.x,
+                    rectangle.y + rectangle.height - (float)thick,
+                    rectangle.width,
+                    (float)thick };
+    graphic_image_draw_rectangle_rec(destination, bar, color);
+
+    bar = (rect_t){ rectangle.x,
+                    rectangle.y + (float)thick,
+                    (float)thick,
+                    rectangle.height - (float)thick * 2.0f };
+    graphic_image_draw_rectangle_rec(destination, bar, color);
+
+    bar = (rect_t){ rectangle.x + rectangle.width - (float)thick,
+                    rectangle.y + (float)thick,
+                    (float)thick,
+                    rectangle.height - (float)thick * 2.0f };
+    graphic_image_draw_rectangle_rec(destination, bar, color);
+}
+
+/*
+ * Rounded rather than truncated: the weights sum to one only up to
+ * float error, and truncation turned a flat 255 into 254 on some
+ * pixels of every triangle.
+ */
+static uint8_t barycentric_mix(float   alpha,
+                               float   beta,
+                               float   gamma,
+                               uint8_t first,
+                               uint8_t second,
+                               uint8_t third)
+{
+    float value = alpha * (float)first + beta * (float)second +
+                  gamma * (float)third + 0.5f;
+
+    if (value < 0.0f)
+        return 0;
+    if (value > 255.0f)
+        return 255;
+
+    return (uint8_t)value;
+}
+
+/*
+ * Barycentric rasteriser. Slower than a scanline walk, but it gives
+ * the interpolation weights for free, which is what the gradient
+ * variant needs, and it handles either winding.
+ */
+void graphic_image_draw_triangle_ex(graphic_image_t *destination,
+                                    vec2_t           v1,
+                                    vec2_t           v2,
+                                    vec2_t           v3,
+                                    graphic_color_t  c1,
+                                    graphic_color_t  c2,
+                                    graphic_color_t  c3)
+{
+    if (!image_usable(destination))
+        return;
+
+    float min_x = (v1.x < v2.x) ?
+                 ((v1.x < v3.x) ? v1.x : v3.x) :
+                 ((v2.x < v3.x) ? v2.x : v3.x);
+    float min_y = (v1.y < v2.y) ?
+                 ((v1.y < v3.y) ? v1.y : v3.y) :
+                 ((v2.y < v3.y) ? v2.y : v3.y);
+    float max_x = (v1.x > v2.x) ?
+                 ((v1.x > v3.x) ? v1.x : v3.x) :
+                 ((v2.x > v3.x) ? v2.x : v3.x);
+    float max_y = (v1.y > v2.y) ?
+                 ((v1.y > v3.y) ? v1.y : v3.y) :
+                 ((v2.y > v3.y) ? v2.y : v3.y);
+
+    float denominator = (v2.y - v3.y) * (v1.x - v3.x) + (v3.x - v2.x) * (v1.y - v3.y);
+
+    if (fabsf(denominator) < MATH_EPSILON)
+        return; /* degenerate */
+
+    int left   = (int)floorf(min_x);
+    int top    = (int)floorf(min_y);
+    int right  = (int)ceilf(max_x);
+    int bottom = (int)ceilf(max_y);
+
+    if (left < 0)
+        left = 0;
+    if (top < 0)
+        top = 0;
+    if (right > destination->width)
+        right = destination->width;
+    if (bottom > destination->height)
+        bottom = destination->height;
+
+    for (int y = top; y < bottom; y++) {
+        for (int x = left; x < right; x++) {
+            float px = (float)x + 0.5f;
+            float py = (float)y + 0.5f;
+            float alpha = ((v2.y - v3.y) *
+                           (px -
+                            v3.x) + (v3.x - v2.x) * (py - v3.y)) / denominator;
+            float beta = ((v3.y - v1.y) *
+                          (px -
+                           v3.x) + (v1.x - v3.x) * (py - v3.y)) / denominator;
+            float           gamma = 1.0f - alpha - beta;
+            graphic_color_t color;
+
+            if (alpha < 0.0f || beta < 0.0f || gamma < 0.0f)
+                continue;
+
+            color.r = barycentric_mix(alpha, beta, gamma, c1.r, c2.r, c3.r);
+            color.g = barycentric_mix(alpha, beta, gamma, c1.g, c2.g, c3.g);
+            color.b = barycentric_mix(alpha, beta, gamma, c1.b, c2.b, c3.b);
+            color.a = barycentric_mix(alpha, beta, gamma, c1.a, c2.a, c3.a);
+
+            image_pixel_write(destination, x, y, color);
+        }
+    }
+}
+
+void graphic_image_draw_triangle(graphic_image_t *destination,
+                                 vec2_t           v1,
+                                 vec2_t           v2,
+                                 vec2_t           v3,
+                                 graphic_color_t  color)
+{
+    graphic_image_draw_triangle_ex(destination,
+                                   v1,
+                                   v2,
+                                   v3,
+                                   color,
+                                   color,
+                                   color);
+}
+
+void graphic_image_draw_triangle_lines(graphic_image_t *destination,
+                                       vec2_t           v1,
+                                       vec2_t           v2,
+                                       vec2_t           v3,
+                                       graphic_color_t  color)
+{
+    graphic_image_draw_line_v(destination, v1, v2, color);
+    graphic_image_draw_line_v(destination, v2, v3, color);
+    graphic_image_draw_line_v(destination, v3, v1, color);
+}
+
+void graphic_image_draw_triangle_fan(graphic_image_t *destination,
+                                     const vec2_t    *points,
+                                     int              point_count,
+                                     graphic_color_t  color)
+{
+    if (points == NULL || point_count < 3)
+        return;
+
+    for (int i = 1; i < point_count - 1; i++)
+        graphic_image_draw_triangle(destination,
+                                    points[0],
+                                    points[i],
+                                    points[i + 1],
+                                    color);
+}
+
+void graphic_image_draw_triangle_strip(graphic_image_t *destination,
+                                       const vec2_t    *points,
+                                       int              point_count,
+                                       graphic_color_t  color)
+{
+    if (points == NULL || point_count < 3)
+        return;
+
+    for (int i = 2; i < point_count; i++)
+        graphic_image_draw_triangle(destination,
+                                    points[i - 2],
+                                    points[i - 1],
+                                    points[i],
+                                    color);
+}
+
+/*
+ * The one drawing call that composites. Source and destination
+ * rectangles may differ in size, in which case the source is sampled
+ * with nearest neighbour, which is what a sprite blit wants.
+ */
+void graphic_image_draw(graphic_image_t *destination,
+                        graphic_image_t  source,
+                        rect_t           source_rectangle,
+                        rect_t           destination_rectangle,
+                        graphic_color_t  tint)
+{
+    if (!image_usable(destination) || !image_usable(&source))
+        return;
+
+    if (destination_rectangle.width  <= 0.0f ||
+        destination_rectangle.height <= 0.0f)
+        return;
+
+    int left   = (int)destination_rectangle.x;
+    int top    = (int)destination_rectangle.y;
+    int right  = left + (int)destination_rectangle.width;
+    int bottom = top + (int)destination_rectangle.height;
+
+    if (left < 0)
+        left = 0;
+    if (top < 0)
+        top = 0;
+    if (right > destination->width)
+        right = destination->width;
+    if (bottom > destination->height)
+        bottom = destination->height;
+
+    for (int y = top; y < bottom; y++) {
+        for (int x = left; x < right; x++) {
+            float u = ((float)x -
+                       destination_rectangle.x) / destination_rectangle.width;
+            float v = ((float)y -
+                       destination_rectangle.y) / destination_rectangle.height;
+            int sx = (int)(source_rectangle.x + u * source_rectangle.width);
+            int sy = (int)(source_rectangle.y + v * source_rectangle.height);
+            graphic_color_t pixel;
+            graphic_color_t under;
+
+            if (sx < 0 || sy < 0 || sx >= source.width || sy >= source.height)
+                continue;
+
+            pixel = image_pixel_read(&source, sx, sy);
+            under = image_pixel_read(destination, x, y);
+
+            image_pixel_write(destination,
+                              x,
+                              y,
+                              graphic_color_alpha_blend(under, pixel, tint));
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
