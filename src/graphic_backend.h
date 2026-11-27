@@ -25,4 +25,26 @@ void graphic_backend_frame_end(void);
 void graphic_backend_clear_color_set(graphic_color_t color);
 bool graphic_backend_swapchain_recreate(void);
 
+/*
+ * Handles the texture module needs. Declared with void * so this
+ * header stays free of vulkan.h for everyone else; the texture code
+ * casts them back.
+ */
+void    *graphic_backend_device_get          (void);
+
+void    *graphic_backend_physical_device_get (void);
+
+void    *graphic_backend_graphics_queue_get  (void);
+
+uint32_t graphic_backend_graphics_family_get (void);
+
+/*
+ * A command buffer for work that must finish before the caller
+ * continues, such as a texture upload. _end submits it and waits, so
+ * the staging buffer can be freed immediately after.
+ */
+void *graphic_backend_command_once_begin (void);
+
+void  graphic_backend_command_once_end   (void *command_buffer);
+
 #endif /* GRAPHIC_BACKEND_H */

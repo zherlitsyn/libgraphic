@@ -163,6 +163,7 @@ add_library(graphic STATIC
     src/graphic_geometry.c
     src/graphic_color.c
     src/graphic_image.c
+    src/graphic_texture.c
     src/graphic_draw.c
     src/graphic_backend.c
     src/graphic_pipeline.c
@@ -226,7 +227,7 @@ if(GRAPHIC_BUILD_EXAMPLES)
     set_target_properties(image PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-    foreach(example window cube input camera2d shapes)
+    foreach(example window cube input camera2d shapes texture)
         add_executable(${example} examples/${example}.c)
         target_link_libraries(${example} PRIVATE graphic)
         set_target_properties(${example} PROPERTIES

@@ -86,4 +86,9 @@ void graphic_input_mouse_position_inject(vec2_t position);
 
 void graphic_input_mouse_wheel_inject(vec2_t motion);
 
+/* implemented in graphic_texture.c, called from graphic_backend.c */
+bool graphic_texture_system_init     (void);
+
+void graphic_texture_system_shutdown (void);
+
 #endif /* GRAPHIC_INTERNAL_H */

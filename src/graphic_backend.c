@@ -701,6 +701,10 @@ static bool frames_create(void)
     if (!quad_index_buffer_create(GRAPHIC_BATCH_VERTICES_DEFAULT))
         return false;
 
+    /* last, because these need the command pool for their uploads */
+    if (!graphic_texture_system_init())
+        return false;
+
     return true;
 }
 
@@ -753,6 +757,96 @@ static bool frames_create(void)
         return false;
 
     return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* handles for the texture module                                     */
+/* ------------------------------------------------------------------ */
+
+void *graphic_backend_device_get(void)
+{
+    return (void*)backend.device;
+}
+
+void *graphic_backend_physical_device_get(void)
+{
+    return (void*)backend.physical_device;
+}
+
+void *graphic_backend_graphics_queue_get(void)
+{
+    return (void*)backend.graphics_queue;
+}
+
+uint32_t graphic_backend_graphics_family_get(void)
+{
+    return backend.graphics_family;
+}
+
+/*
+ * Uploads are rare and happen at load time, so this takes the simple
+ * road: allocate, record, submit, wait, free. A transfer queue and a
+ * ring of staging buffers would be faster and is not worth it until
+ * something streams textures during a frame.
+ */
+void *graphic_backend_command_once_begin(void)
+{
+    if (backend.device == VK_NULL_HANDLE)
+        return NULL;
+
+    VkCommandBufferAllocateInfo allocate = { 0 };
+    allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocate.commandPool        = backend.command_pool;
+    allocate.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1;
+
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(backend.device,
+                                 &allocate,
+                                 &command_buffer) != VK_SUCCESS)
+        return NULL;
+
+    VkCommandBufferBeginInfo begin = { 0 };
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+    vkBeginCommandBuffer(command_buffer, &begin);
+
+    return (void *)command_buffer;
+}
+
+void graphic_backend_command_once_end(void *handle)
+{
+    VkCommandBuffer command_buffer = (VkCommandBuffer)handle;
+    
+    if (command_buffer == VK_NULL_HANDLE)
+        return;
+
+    vkEndCommandBuffer(command_buffer);
+
+    VkFenceCreateInfo fence_info     = { 0 };
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(backend.device, &fence_info, NULL, &fence);
+
+    VkCommandBufferSubmitInfo command = { 0 };
+    command.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    command.commandBuffer = command_buffer;
+
+    VkSubmitInfo2 submit = { 0 };
+    submit.sType                  = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos    = &command;
+
+    vkQueueSubmit2(backend.graphics_queue, 1, &submit, fence);
+    vkWaitForFences(backend.device, 1, &fence, VK_TRUE, UINT64_MAX);
+
+    vkDestroyFence(backend.device, fence, NULL);
+    vkFreeCommandBuffers(backend.device,
+                         backend.command_pool,
+                         1,
+                         &command_buffer);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1306,6 +1400,7 @@ void graphic_backend_shutdown(void)
     if (backend.device != VK_NULL_HANDLE)
         vkDeviceWaitIdle(backend.device);
 
+    graphic_texture_system_shutdown();
     graphic_pipeline_shutdown();
 
     graphic_buffer_destroy(&backend.quad_index_buffer);

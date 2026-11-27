@@ -56,6 +56,17 @@ bool graphic_gpu_image_create(struct graphic_gpu_image *image,
 
 void graphic_gpu_image_destroy(struct graphic_gpu_image *image);
 
+/*
+ * The escape hatch for callers that need to fill in the whole
+ * VkImageCreateInfo themselves, such as a texture with a mip chain.
+ * No view is created; that is the caller's business.
+ */
+bool graphic_gpu_image_raw_create  (const VkImageCreateInfo *info,
+                                    VkImage                 *image,
+                                    void                   **allocation);
+
+void graphic_gpu_image_raw_destroy (VkImage image, void *allocation);
+
 #ifdef __cplusplus
 }
 #endif

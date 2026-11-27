@@ -174,6 +174,36 @@ bool graphic_gpu_image_create(struct graphic_gpu_image *image,
     return true;
 }
 
+bool graphic_gpu_image_raw_create(const VkImageCreateInfo *info,
+					              VkImage                 *image,
+					              void                   **allocation)
+{
+	VmaAllocationCreateInfo allocation_info = {};
+	VmaAllocation handle = VK_NULL_HANDLE;
+
+	if (info == nullptr || image == nullptr || allocation == nullptr)
+		return false;
+
+	allocation_info.usage = VMA_MEMORY_USAGE_AUTO;
+
+	if (vmaCreateImage(allocator, info, &allocation_info, image, &handle,
+			   nullptr) != VK_SUCCESS)
+		return false;
+
+	*allocation = handle;
+
+	return true;
+}
+
+void graphic_gpu_image_raw_destroy(VkImage image,
+					               void   *allocation)
+{
+	if (image == VK_NULL_HANDLE)
+		return;
+
+	vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+}
+
 void graphic_gpu_image_destroy(struct graphic_gpu_image *image)
 {
     if (image->handle == VK_NULL_HANDLE)

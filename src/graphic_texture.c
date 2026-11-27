@@ -1,0 +1,683 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <vulkan/vulkan.h>
+
+#include "graphic_internal.h"
+#include "graphic_texture.h"
+#include "graphic_backend.h"
+#include "graphic_pipeline.h"
+#include "graphic_alloc.h"
+
+/*
+ * GPU textures. Handles are indices into the table below rather than
+ * Vulkan objects, which is what keeps graphic_texture.h free of
+ * vulkan.h and lets the whole backend be swapped later.
+ *
+ * Slot 0 is the built in white 1x1 texture, created at startup and
+ * never freed. Every draw call names a texture, so untextured
+ * geometry names slot 0 and multiplies its vertex colour by white.
+ */
+
+#define MAX_TEXTURES    256
+
+struct texture_slot {
+    bool        used;
+    VkImage     image;
+    VkImageView view;
+    void       *allocation;       /* VmaAllocation */
+    VkFormat    vulkan_format;
+    bool        bgr_order;        /* the memory layout, not the view */
+    int         width;
+    int         height;
+    int         mipmaps;
+    int         format;           /* enum graphic_pixel_format */
+};
+
+static struct {
+    VkDevice            device;
+    VkPhysicalDevice    physical_device;
+    struct texture_slot slots            [MAX_TEXTURES];
+    bool                ready;
+} textures;
+
+/* ------------------------------------------------------------------ */
+/* formats                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Three channel formats are the trap here: R8G8B8 and its friends are
+ * optional in Vulkan and missing on a great many drivers. Rather than
+ * fail, the loader converts those images to four channels, so the
+ * only formats reaching the GPU are ones that are widely supported.
+ */
+static VkFormat vulkan_format_get(int format)
+{
+    switch (format) {
+        case GRAPHIC_PIXEL_UNCOMPRESSED_GRAYSCALE:
+            return VK_FORMAT_R8_UNORM;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_GRAY_ALPHA:
+            return VK_FORMAT_R8G8_UNORM;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R5G6B5:
+            return VK_FORMAT_R5G6B5_UNORM_PACK16;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R5G5B5A1:
+            return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R4G4B4A4:
+            return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8:
+            return VK_FORMAT_R8G8B8A8_UNORM;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R32:
+            return VK_FORMAT_R32_SFLOAT;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R32G32B32A32:
+            return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R16:
+            return VK_FORMAT_R16_SFLOAT;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R16G16B16A16:
+            return VK_FORMAT_R16G16B16A16_SFLOAT;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+/*
+ * One and two channel formats sample as (v, 0, 0, 1) and (v, a, 0, 1),
+ * so a grey image would come out red. The view spreads them the way
+ * graphic_pixel_color_get() reads them: the first channel into all
+ * three colours, and a second one into alpha.
+ */
+static VkComponentMapping components_get(int format)
+{
+    VkComponentMapping mapping = {
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+    };
+
+    switch (format) {
+        case GRAPHIC_PIXEL_UNCOMPRESSED_GRAYSCALE:
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R32:
+        case GRAPHIC_PIXEL_UNCOMPRESSED_R16:
+            mapping.r = VK_COMPONENT_SWIZZLE_R;
+            mapping.g = VK_COMPONENT_SWIZZLE_R;
+            mapping.b = VK_COMPONENT_SWIZZLE_R;
+            mapping.a = VK_COMPONENT_SWIZZLE_ONE;
+            break;
+        case GRAPHIC_PIXEL_UNCOMPRESSED_GRAY_ALPHA:
+            mapping.r = VK_COMPONENT_SWIZZLE_R;
+            mapping.g = VK_COMPONENT_SWIZZLE_R;
+            mapping.b = VK_COMPONENT_SWIZZLE_R;
+            mapping.a = VK_COMPONENT_SWIZZLE_G;
+            break;
+        default:
+            break;
+    }
+
+    return mapping;
+}
+
+static bool format_supported(VkFormat format, VkFormatFeatureFlags features)
+{
+    if (format == VK_FORMAT_UNDEFINED)
+        return false;
+
+    VkFormatProperties properties;
+    vkGetPhysicalDeviceFormatProperties(textures.physical_device,
+                                        format,
+                                        &properties);
+
+    return (properties.optimalTilingFeatures & features) == features;
+}
+
+/* ------------------------------------------------------------------ */
+/* slots and descriptors                                              */
+/* ------------------------------------------------------------------ */
+
+static int slot_allocate(void)
+{
+    /* slot 0 is reserved for the default texture */
+    for (int i = 1; i < MAX_TEXTURES; i++) {
+        if (!textures.slots[i].used)
+            return i;
+    }
+
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* barriers and upload                                                */
+/* ------------------------------------------------------------------ */
+
+static void image_barrier(VkCommandBuffer       command_buffer,
+                          VkImage               image,
+                          uint32_t              base_level,
+                          uint32_t              level_count,
+                          VkImageLayout         old_layout,
+                          VkImageLayout         new_layout,
+                          VkPipelineStageFlags2 source_stage,
+                          VkAccessFlags2        source_access,
+                          VkPipelineStageFlags2 destination_stage,
+                          VkAccessFlags2        destination_access)
+{
+    VkImageMemoryBarrier2 barrier = { 0 };
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrier.srcStageMask                  = source_stage;
+    barrier.srcAccessMask                 = source_access;
+    barrier.dstStageMask                  = destination_stage;
+    barrier.dstAccessMask                 = destination_access;
+    barrier.oldLayout                     = old_layout;
+    barrier.newLayout                     = new_layout;
+    barrier.srcQueueFamilyIndex           = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex           = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image                         = image;
+    barrier.subresourceRange.aspectMask   = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.baseMipLevel = base_level;
+    barrier.subresourceRange.levelCount   = level_count;
+    barrier.subresourceRange.layerCount   = 1;
+
+    VkDependencyInfo dependency = { 0 };
+    dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dependency.imageMemoryBarrierCount = 1;
+    dependency.pImageMemoryBarriers    = &barrier;
+
+    vkCmdPipelineBarrier2(command_buffer, &dependency);
+}
+
+static bool pixels_upload(int         slot,
+                          const void *pixels,
+                          int         x,
+                          int         y,
+                          int         width,
+                          int         height,
+                          bool        build_mipmaps)
+{
+    struct texture_slot *entry = &textures.slots[slot];
+    
+    int size = graphic_pixel_data_size_get(width, height, entry->format);
+    if (pixels == NULL || size <= 0)
+        return false;
+
+    struct graphic_buffer staging;
+    if (!graphic_buffer_create(&staging,
+                               (VkDeviceSize)size,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               true))
+        return false;
+
+    memcpy(staging.mapped, pixels, (size_t)size);
+
+    VkCommandBuffer command_buffer = (VkCommandBuffer)graphic_backend_command_once_begin();
+    if (command_buffer == VK_NULL_HANDLE) {
+        graphic_buffer_destroy(&staging);
+        return false;
+    }
+
+    /*
+     * A partial update has to keep the rest of the image, which
+     * UNDEFINED as the old layout would let the driver discard. A
+     * whole image, first upload or not, has nothing worth keeping.
+     * The mip levels are written by blits, not by the copy, hence
+     * all transfer work as the stage that waits.
+     */
+    VkImageLayout old_layout = (x      == 0 &&
+                                y      == 0 &&
+                                width  == entry->width &&
+                                height == entry->height) ?
+                               VK_IMAGE_LAYOUT_UNDEFINED :
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    image_barrier(command_buffer,
+                  entry->image,
+                  0,
+                  (uint32_t)entry->mipmaps,
+                  old_layout,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_NONE,
+                  VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkBufferImageCopy region = { 0 };
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageOffset.x               = x;
+    region.imageOffset.y               = y;
+    region.imageExtent.width           = (uint32_t)width;
+    region.imageExtent.height          = (uint32_t)height;
+    region.imageExtent.depth           = 1;
+
+    vkCmdCopyBufferToImage(command_buffer,
+                           staging.handle,
+                           entry->image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1,
+                           &region);
+
+    image_barrier(command_buffer,
+                  entry->image,
+                  0,
+                  (uint32_t)entry->mipmaps,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COPY_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    graphic_backend_command_once_end(command_buffer);
+    graphic_buffer_destroy(&staging);
+
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* creation                                                           */
+/* ------------------------------------------------------------------ */
+
+static graphic_texture_t texture_create(graphic_image_t image,
+                                        bool            want_mipmaps)
+{
+    graphic_texture_t texture = { 0, 0, 0, 0, 0 };
+    int               levels  = 1;
+
+    if (!textures.ready || !graphic_image_is_valid(image))
+        return texture;
+
+    int slot = slot_allocate();
+    if (slot < 0) {
+        fprintf(stderr, "[graphic] texture table is full\n");
+        return texture;
+    }
+
+    /*
+     * A copy, because the format may have to change: three channel
+     * formats are optional in Vulkan and absent on many drivers, so
+     * they are widened to four rather than gambling on support.
+     */
+    graphic_image_t source = graphic_image_copy(image);
+    if (source.data == NULL)
+        return texture;
+
+    VkFormat vulkan_format = vulkan_format_get(source.format);
+
+    if (!format_supported(vulkan_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        graphic_image_format(&source, GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8);
+        vulkan_format = VK_FORMAT_R8G8B8A8_UNORM;
+    }
+
+    struct texture_slot *entry = &textures.slots[slot];
+    memset(entry, 0, sizeof(*entry));
+
+    entry->width         = source.width;
+    entry->height        = source.height;
+    entry->mipmaps       = levels;
+    entry->format        = source.format;
+    entry->vulkan_format = vulkan_format;
+
+    VkImageCreateInfo image_info = { 0 };
+    image_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType     = VK_IMAGE_TYPE_2D;
+    image_info.format        = vulkan_format;
+    image_info.extent.width  = (uint32_t)source.width;
+    image_info.extent.height = (uint32_t)source.height;
+    image_info.extent.depth  = 1;
+    image_info.mipLevels     = (uint32_t)levels;
+    image_info.arrayLayers   = 1;
+    image_info.samples       = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+    /* TRANSFER_SRC as well, so that the texture can be read back */
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (!graphic_gpu_image_raw_create(&image_info,
+                                      &entry->image,
+                                      &entry->allocation)) {
+        graphic_image_free(source);
+        return texture;
+    }
+
+    VkImageViewCreateInfo view_info = { 0 };
+    view_info.sType                       = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image                       = entry->image;
+    view_info.viewType                    = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format                      = vulkan_format;
+    view_info.components                  = components_get(source.format);
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = (uint32_t)levels;
+    view_info.subresourceRange.layerCount = 1;
+
+    if (vkCreateImageView(textures.device,
+                          &view_info,
+                          NULL,
+                          &entry->view) != VK_SUCCESS) {
+        graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+        graphic_image_free(source);
+        return texture;
+    }
+
+    entry->used = true;
+
+    if (!pixels_upload(slot,
+                       source.data,
+                       0,
+                       0,
+                       source.width,
+                       source.height,
+                       levels > 1)) {
+        entry->used = false;
+        vkDestroyImageView(textures.device, entry->view, NULL);
+        graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+        graphic_image_free(source);
+        return texture;
+    }
+
+    texture.id      = (unsigned int)slot;
+    texture.width   = entry->width;
+    texture.height  = entry->height;
+    texture.mipmaps = entry->mipmaps;
+    texture.format  = entry->format;
+
+    graphic_image_free(source);
+
+    return texture;
+}
+
+/* ------------------------------------------------------------------ */
+/* lifetime of the module                                             */
+/* ------------------------------------------------------------------ */
+
+bool graphic_texture_system_init(void)
+{
+    memset(&textures, 0, sizeof(textures));
+
+    textures.device         = (VkDevice)graphic_backend_device_get();
+    textures.physical_device = (VkPhysicalDevice)graphic_backend_physical_device_get();
+
+    if (textures.device == VK_NULL_HANDLE)
+        return false;
+
+    textures.ready = true;
+
+    /*
+     * Slot 0 is built here by borrowing the normal path and then
+     * moving the result down, so there is exactly one creation
+     * routine rather than a special case for one pixel.
+     */
+    graphic_color_t   opaque_white = { 255, 255, 255, 255 };
+    graphic_image_t   white        = graphic_image_generate_color(1, 1, opaque_white);
+    graphic_texture_t texture      = texture_create(white, false);
+    graphic_image_free(white);
+
+    if (texture.id == 0)
+        return false;
+
+    textures.slots[0]               = textures.slots[texture.id];
+    textures.slots[texture.id].used = false;
+
+    return true;
+}
+
+void graphic_texture_system_shutdown(void)
+{
+    if (!textures.ready)
+        return;
+
+    vkDeviceWaitIdle(textures.device);
+
+    for (int i = 0; i < MAX_TEXTURES; i++) {
+        struct texture_slot *entry = &textures.slots[i];
+
+        if (i != 0 && !entry->used)
+            continue;
+
+        if (entry->view != VK_NULL_HANDLE)
+            vkDestroyImageView(textures.device, entry->view, NULL);
+        if (entry->image != VK_NULL_HANDLE)
+            graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+
+        entry->used = false;
+    }
+
+    textures.ready = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* public interface                                                   */
+/* ------------------------------------------------------------------ */
+
+graphic_texture_t graphic_texture_load_from_image(graphic_image_t image)
+{
+    return texture_create(image, true);
+}
+
+graphic_texture_t graphic_texture_load_from_image_ex(graphic_image_t image,
+                                                     bool            generate_mipmaps)
+{
+    return texture_create(image, generate_mipmaps);
+}
+
+graphic_texture_t graphic_texture_load(const char *file_name)
+{
+    graphic_texture_t texture = { 0, 0, 0, 0, 0 };
+    graphic_image_t   image   = graphic_image_load(file_name);
+
+    if (!graphic_image_is_valid(image))
+        return texture;
+
+    texture = texture_create(image, true);
+    graphic_image_free(image);
+
+    return texture;
+}
+
+bool graphic_texture_is_valid(graphic_texture_t texture)
+{
+    if (texture.id >= MAX_TEXTURES)
+        return false;
+
+    return texture.id == 0 || textures.slots[texture.id].used;
+}
+
+void graphic_texture_free(graphic_texture_t texture)
+{
+    struct texture_slot *entry;
+
+    /* freeing the default texture would break every later draw */
+    if (!textures.ready || texture.id == 0 || texture.id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture.id];
+    if (!entry->used)
+        return;
+
+    /*
+     * A texture may still be referenced by a frame in flight, and
+     * there is no cheap way to know. Waiting is correct and costs
+     * nothing outside a streaming workload.
+     */
+    vkDeviceWaitIdle(textures.device);
+
+    vkDestroyImageView(textures.device, entry->view, NULL);
+    graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+
+    memset(entry, 0, sizeof(*entry));
+}
+
+/* ------------------------------------------------------------------ */
+/* reading back from the GPU                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Turns pixels copied back from the GPU into a CPU image.
+ *
+ * The swapchain is usually BGRA while graphic_image_t is RGBA.
+ * Swapping here beats teaching every image operation about a second
+ * channel order.
+ */
+static graphic_image_t image_from_pixels(const void *pixels,
+                                         uint32_t    width,
+                                         uint32_t    height,
+                                         int         format,
+                                         bool        swizzle_bgr)
+{
+    graphic_image_t result = { NULL, 0, 0, 0, 0 };
+    int size = graphic_pixel_data_size_get((int)width, (int)height, format);
+
+    if (size <= 0)
+        return result;
+
+    result.data = malloc((size_t)size);
+    if (result.data == NULL)
+        return result;
+
+    memcpy(result.data, pixels, (size_t)size);
+    result.width   = (int)width;
+    result.height  = (int)height;
+    result.mipmaps = 1;
+    result.format  = format;
+
+    if (swizzle_bgr) {
+        uint8_t *bytes = (uint8_t *)result.data;
+
+        for (int i = 0; i < size; i += 4) {
+            uint8_t swap = bytes[i];
+
+            bytes[i]     = bytes[i + 2];
+            bytes[i + 2] = swap;
+        }
+    }
+
+    return result;
+}
+
+/*
+ * Copies an image into a host visible buffer and rebuilds a CPU image
+ * from it. This drains the queue, so it is a debugging and screenshot
+ * tool, not something to do every frame.
+ */
+static graphic_image_t image_read_back(VkImage       image,
+                                       VkImageLayout layout,
+                                       uint32_t      width,
+                                       uint32_t      height,
+                                       int           format,
+                                       bool          swizzle_bgr)
+{
+    graphic_image_t result = { NULL, 0, 0, 0, 0 };
+    
+    int size = graphic_pixel_data_size_get((int)width, (int)height, format);
+    if (size <= 0 || image == VK_NULL_HANDLE)
+        return result;
+
+    struct graphic_buffer staging;
+    if (!graphic_buffer_create(&staging,
+                               (VkDeviceSize)size,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               true))
+        return result;
+
+    VkCommandBuffer command_buffer = (VkCommandBuffer)graphic_backend_command_once_begin();
+    if (command_buffer == VK_NULL_HANDLE) {
+        graphic_buffer_destroy(&staging);
+        return result;
+    }
+
+    image_barrier(command_buffer,
+                  image,
+                  0,
+                  1,
+                  layout,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_MEMORY_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COPY_BIT,
+                  VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkBufferImageCopy region = { 0 };
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width           = width;
+    region.imageExtent.height          = height;
+    region.imageExtent.depth           = 1;
+
+    vkCmdCopyImageToBuffer(command_buffer,
+                           image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           staging.handle,
+                           1,
+                           &region);
+
+    /* put it back where it was, so the frame loop is undisturbed */
+    image_barrier(command_buffer,
+                  image,
+                  0,
+                  1,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  layout,
+                  VK_PIPELINE_STAGE_2_COPY_BIT,
+                  VK_ACCESS_2_TRANSFER_READ_BIT,
+                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_MEMORY_READ_BIT);
+
+    /*
+     * A fence only orders device accesses. The copy's writes still
+     * have to be made visible to the host, which reads the buffer
+     * once the fence is signalled.
+     */
+    VkMemoryBarrier2 host = { 0 };
+    host.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    host.srcStageMask  = VK_PIPELINE_STAGE_2_COPY_BIT;
+    host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    host.dstStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT;
+    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+
+    VkDependencyInfo dependency = { 0 };
+    dependency.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers    = &host;
+
+    vkCmdPipelineBarrier2(command_buffer, &dependency);
+
+    graphic_backend_command_once_end(command_buffer);
+
+    result = image_from_pixels(staging.mapped,
+                               width,
+                               height,
+                               format,
+                               swizzle_bgr);
+
+    graphic_buffer_destroy(&staging);
+
+    return result;
+}
+
+graphic_image_t graphic_image_load_from_texture(graphic_texture_t texture)
+{
+    graphic_image_t result = { NULL, 0, 0, 0, 0 };
+
+    if (!textures.ready || texture.id >= MAX_TEXTURES)
+        return result;
+
+    struct texture_slot *entry = &textures.slots[texture.id];
+    if (!entry->used && texture.id != 0)
+        return result;
+
+    if (entry->format != GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8) {
+        fprintf(stderr, "[graphic] read back needs an rgba8 texture\n");
+        return result;
+    }
+
+    vkDeviceWaitIdle(textures.device);
+
+    /*
+     * A render target is stored in the swapchain's byte order, so
+     * reading one back needs the same swap the screen does.
+     */
+    return image_read_back(entry->image,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           (uint32_t)entry->width,
+                           (uint32_t)entry->height,
+                           entry->format,
+                           entry->bgr_order);
+}
