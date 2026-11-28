@@ -29,6 +29,37 @@ typedef struct graphic_texture {
     int          format; /* enum graphic_pixel_format */
 } graphic_texture_t;
 
+enum graphic_texture_filter {
+    GRAPHIC_TEXTURE_FILTER_POINT = 0,
+    GRAPHIC_TEXTURE_FILTER_BILINEAR,
+    GRAPHIC_TEXTURE_FILTER_TRILINEAR,    /* needs mipmaps */
+    GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_4X,
+    GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_8X,
+    GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_16X,
+};
+
+enum graphic_texture_wrap {
+    GRAPHIC_TEXTURE_WRAP_REPEAT = 0,
+    GRAPHIC_TEXTURE_WRAP_CLAMP,
+    GRAPHIC_TEXTURE_WRAP_MIRROR_REPEAT,
+    GRAPHIC_TEXTURE_WRAP_MIRROR_CLAMP,
+};
+
+enum graphic_npatch_layout {
+    GRAPHIC_NPATCH_NINE_PATCH = 0,            /* 3x3 */
+    GRAPHIC_NPATCH_THREE_PATCH_VERTICAL,      /* 1x3 */
+    GRAPHIC_NPATCH_THREE_PATCH_HORIZONTAL,    /* 3x1 */
+};
+
+typedef struct graphic_npatch_info {
+    rect_t source;
+    int    left;
+    int    top;
+    int    right;
+    int    bottom;
+    int    layout; /* enum graphic_npatch_layout */
+} graphic_npatch_info_t;
+
 /* ------------------------------------------------------------------ */
 /* resources                                                          */
 /* ------------------------------------------------------------------ */
@@ -52,6 +83,47 @@ void graphic_texture_free(graphic_texture_t texture);
 
 /* reads pixels back from the GPU, which stalls until the queue drains */
 graphic_image_t graphic_image_load_from_texture(graphic_texture_t texture);
+
+/* ------------------------------------------------------------------ */
+/* drawing                                                             */
+/*                                                                     */
+/* A negative width or height in the source rectangle mirrors the      */
+/* texture on that axis, which is the usual way to flip a sprite.      */
+/* ------------------------------------------------------------------ */
+
+void graphic_texture_draw        (graphic_texture_t texture,
+                                  int               x,
+                                  int               y,
+                                  graphic_color_t   tint);
+
+void graphic_texture_draw_v      (graphic_texture_t texture,
+                                  vec2_t            position,
+                                  graphic_color_t   tint);
+
+void graphic_texture_draw_ex     (graphic_texture_t texture,
+                                  vec2_t            position,
+                                  float             rotation,
+                                  float             scale,
+                                  graphic_color_t   tint);
+
+void graphic_texture_draw_rec    (graphic_texture_t texture,
+                                  rect_t            source,
+                                  vec2_t            position,
+                                  graphic_color_t   tint);
+
+void graphic_texture_draw_pro    (graphic_texture_t texture,
+                                  rect_t            source,
+                                  rect_t            destination,
+                                  vec2_t            origin,
+                                  float             rotation,
+                                  graphic_color_t   tint);
+
+void graphic_texture_draw_npatch (graphic_texture_t     texture,
+                                  graphic_npatch_info_t npatch_info,
+                                  rect_t                destination,
+                                  vec2_t                origin,
+                                  float                 rotation,
+                                  graphic_color_t       tint);
 
 #ifdef __cplusplus
 }

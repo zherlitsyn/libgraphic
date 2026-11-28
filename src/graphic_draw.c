@@ -18,16 +18,55 @@
 #define SPLINE_SEGMENT_DIVISIONS    24
 #define BEZIER_LINE_DIVISIONS       24
 
+static graphic_texture_t shapes_texture;
+static rect_t shapes_texture_rect = { 0.0f, 0.0f, 1.0f, 1.0f };
+static vec2_t shapes_texcoord     = { 0.5f, 0.5f };
+
+/*
+ * Every shape samples one point, the middle of this rectangle. With
+ * the default white 1x1 texture that multiplies by white and vanishes;
+ * point it at the white pixel of an atlas and shapes batch together
+ * with the sprites drawn from the same atlas.
+ */
+void graphic_draw_texture_set(graphic_texture_t texture, rect_t source)
+{
+    shapes_texture      = texture;
+    shapes_texture_rect = source;
+
+    if (texture.width > 0 && texture.height > 0) {
+        shapes_texcoord.x = (source.x +
+                             source.width / 2.0f) / (float)texture.width;
+        shapes_texcoord.y = (source.y +
+                             source.height / 2.0f) / (float)texture.height;
+    } else {
+        shapes_texcoord.x = 0.5f;
+        shapes_texcoord.y = 0.5f;
+    }
+}
+
+graphic_texture_t graphic_draw_texture_get(void)
+{
+    return shapes_texture;
+}
+
+rect_t graphic_draw_texture_rectangle_get(void)
+{
+    return shapes_texture_rect;
+}
+
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
 /* ------------------------------------------------------------------ */
 
 /*
- * Called by every shape before its vertices, so that one place decides
- * what a shape's colour becomes in the batch.
+ * Called by every shape before its vertices. Besides the colour it
+ * pins the shapes texture, so a shape drawn straight after a sprite
+ * does not inherit the sprite's texture.
  */
 static void color_apply(graphic_color_t color)
 {
+    graphic_batch_texture_set(shapes_texture.id);
+    graphic_texcoord2f(shapes_texcoord.x, shapes_texcoord.y);
     graphic_color4ub(color.r, color.g, color.b, color.a);
 }
 
@@ -1559,6 +1598,286 @@ void graphic_draw_spline_bezier_cubic(const vec2_t   *points,
         graphic_draw_spline_segment_bezier_cubic(points[i],
                              points[i + 1],
                              points[i + 2],
-                             points[i + 3], thick,
+                             points[i + 3],
+                             thick,
                              color);
+}
+
+/* ------------------------------------------------------------------ */
+/* textures                                                            */
+/*                                                                     */
+/* All of these end up in graphic_texture_draw_pro, which is the only  */
+/* one that has to think about rotation and mirroring.                 */
+/* ------------------------------------------------------------------ */
+
+void graphic_texture_draw_pro(graphic_texture_t texture,
+                              rect_t            source,
+                              rect_t            destination,
+                              vec2_t            origin,
+                              float             rotation,
+                              graphic_color_t   tint)
+{
+    if (!graphic_texture_is_valid(texture) ||
+        texture.width  <= 0                ||
+        texture.height <= 0)
+        return;
+
+    /* a negative extent mirrors, which is how a sprite is flipped */
+    bool flip_x = false;
+    if (source.width < 0.0f) {
+        flip_x       = true;
+        source.width = -source.width;
+    }
+    if (source.height < 0.0f)
+        source.y -= source.height;
+
+    float u0 = source.x / (float)texture.width;
+    float v0 = source.y / (float)texture.height;
+    float u1 = (source.x + source.width) / (float)texture.width;
+    float v1 = (source.y + source.height) / (float)texture.height;
+
+    if (flip_x) {
+        float swap = u0;
+
+        u0 = u1;
+        u1 = swap;
+    }
+
+    float sin_rotation = 0.0f;
+    float cos_rotation = 1.0f;
+    if (rotation != 0.0f) {
+        float radians = rotation * DEG2RAD;
+
+        sin_rotation = sinf(radians);
+        cos_rotation = cosf(radians);
+    }
+
+    float x      = destination.x;
+    float y      = destination.y;
+    float dx     = -origin.x;
+    float dy     = -origin.y;
+    float width  = destination.width;
+    float height = destination.height;
+
+    vec2_t corner[4];
+    corner[0].x = x + dx * cos_rotation - dy * sin_rotation;
+    corner[0].y = y + dx * sin_rotation + dy * cos_rotation;
+
+    corner[1].x = x + dx * cos_rotation - (dy + height) * sin_rotation;
+    corner[1].y = y + dx * sin_rotation + (dy + height) * cos_rotation;
+
+    corner[2].x = x + (dx + width)  * cos_rotation -
+                      (dy + height) * sin_rotation;
+    corner[2].y = y + (dx + width)  * sin_rotation +
+                      (dy + height) * cos_rotation;
+
+    corner[3].x = x + (dx + width) * cos_rotation - dy * sin_rotation;
+    corner[3].y = y + (dx + width) * sin_rotation + dy * cos_rotation;
+
+    graphic_batch_texture_set(texture.id);
+
+    /* the tint only: color_apply() would name the shapes texture */
+    graphic_begin(GRAPHIC_DRAW_QUADS);
+    graphic_color4ub(tint.r, tint.g, tint.b, tint.a);
+
+    graphic_texcoord2f(u0, v0);
+    graphic_vertex2f(corner[0].x, corner[0].y);
+
+    graphic_texcoord2f(u0, v1);
+    graphic_vertex2f(corner[1].x, corner[1].y);
+
+    graphic_texcoord2f(u1, v1);
+    graphic_vertex2f(corner[2].x, corner[2].y);
+
+    graphic_texcoord2f(u1, v0);
+    graphic_vertex2f(corner[3].x, corner[3].y);
+
+    graphic_end();
+
+    /*
+     * Back to the shapes texture, so a following shape is not tinted
+     * by whatever sprite happened to be drawn last.
+     */
+    graphic_batch_texture_set(shapes_texture.id);
+    graphic_texcoord2f(shapes_texcoord.x, shapes_texcoord.y);
+}
+
+void graphic_texture_draw_rec(graphic_texture_t texture,
+                              rect_t            source,
+                              vec2_t            position,
+                              graphic_color_t   tint)
+{
+    rect_t destination = { position.x,
+                           position.y,
+                           fabsf(source.width),
+                           fabsf(source.height) };
+
+    vec2_t origin      = { 0.0f, 0.0f };
+
+    graphic_texture_draw_pro(texture, source, destination, origin, 0.0f, tint);
+}
+
+void graphic_texture_draw_ex(graphic_texture_t texture,
+                             vec2_t            position,
+                             float             rotation,
+                             float             scale,
+                             graphic_color_t   tint)
+{
+    rect_t source = { 0.0f, 0.0f, (float)texture.width, (float)texture.height };
+
+    rect_t destination = { position.x,
+                           position.y,
+                           (float)texture.width  * scale,
+                           (float)texture.height * scale };
+
+    vec2_t origin = { 0.0f, 0.0f };
+
+    graphic_texture_draw_pro(texture,
+                             source,
+                             destination,
+                             origin,
+                             rotation,
+                             tint);
+}
+
+void graphic_texture_draw_v(graphic_texture_t texture,
+                            vec2_t            position,
+                            graphic_color_t   tint)
+{
+    graphic_texture_draw_ex(texture, position, 0.0f, 1.0f, tint);
+}
+
+void graphic_texture_draw(graphic_texture_t texture,
+                          int               x,
+                          int               y,
+                          graphic_color_t   tint)
+{
+    vec2_t position = { (float)x, (float)y };
+
+    graphic_texture_draw_v(texture, position, tint);
+}
+
+/*
+ * Nine patch: the corners keep their size, the edges stretch along one
+ * axis and the middle stretches along both. The three patch layouts
+ * collapse one axis to a single row or column.
+ *
+ * Every piece is drawn at the patch's own position, with its offset
+ * inside the patch folded into the origin, so that a rotation turns
+ * the patch as a whole about origin. Drawn at their own corners, the
+ * pieces would each turn about a different point and come apart.
+ */
+void graphic_texture_draw_npatch(graphic_texture_t     texture,
+                                 graphic_npatch_info_t npatch_info,
+                                 rect_t                destination,
+                                 vec2_t                origin,
+                                 float                 rotation,
+                                 graphic_color_t       tint)
+{
+    if (!graphic_texture_is_valid(texture))
+        return;
+
+    float left   = (float)npatch_info.left;
+    float top    = (float)npatch_info.top;
+    float right  = (float)npatch_info.right;
+    float bottom = (float)npatch_info.bottom;
+
+    if (npatch_info.layout == GRAPHIC_NPATCH_THREE_PATCH_HORIZONTAL) {
+        top    = 0.0f;
+        bottom = 0.0f;
+    } else if (npatch_info.layout == GRAPHIC_NPATCH_THREE_PATCH_VERTICAL) {
+        left  = 0.0f;
+        right = 0.0f;
+    }
+
+    /* the borders cannot be larger than what they are drawn into */
+    if (left + right > destination.width) {
+        float scale = destination.width / (left + right);
+
+        left  *= scale;
+        right *= scale;
+    }
+    if (top + bottom > destination.height) {
+        float scale = destination.height / (top + bottom);
+
+        top    *= scale;
+        bottom *= scale;
+    }
+
+    rect_t source = npatch_info.source;
+    float source_middle_width = source.width   - (float)npatch_info.left -
+                                                 (float)npatch_info.right;
+    float source_middle_height = source.height - (float)npatch_info.top -
+                                                 (float)npatch_info.bottom;
+
+    float destination_middle_width  = destination.width  - left - right;
+    float destination_middle_height = destination.height - top  - bottom;
+
+    for (int row = 0; row < 3; row++) {
+        for (int column = 0; column < 3; column++) {
+            rect_t piece_source;
+            rect_t piece_destination;
+            vec2_t piece_origin;
+            float source_x[3] = {
+                source.x, source.x + (float)npatch_info.left,
+                source.x + source.width -
+                (float)npatch_info.right,
+            };
+            float source_y[3] = {
+                source.y, source.y + (float)npatch_info.top,
+                source.y + source.height -
+                (float)npatch_info.bottom,
+            };
+            float source_w[3] = {
+                (float)npatch_info.left, source_middle_width,
+                (float)npatch_info.right,
+            };
+            float source_h[3] = {
+                (float)npatch_info.top, source_middle_height,
+                (float)npatch_info.bottom,
+            };
+            float destination_x[3] = {
+                destination.x, destination.x + left,
+                destination.x + destination.width - right,
+            };
+            float destination_y[3] = {
+                destination.y, destination.y + top,
+                destination.y + destination.height - bottom,
+            };
+            float destination_w[3] = {
+                left, destination_middle_width, right,
+            };
+            float destination_h[3] = {
+                top, destination_middle_height, bottom,
+            };
+
+            if (source_w[column]      <= 0.0f ||
+                source_h[row]         <= 0.0f ||
+                destination_w[column] <= 0.0f ||
+                destination_h[row]    <= 0.0f)
+                continue;
+
+            piece_source = (rect_t){ source_x[column],
+                                     source_y[row],
+                                     source_w[column],
+                                     source_h[row] };
+
+            piece_destination = (rect_t){ destination_x[column],
+                                          destination_y[row],
+                                          destination_w[column],
+                                          destination_h[row] };
+
+            piece_origin.x = origin.x - (piece_destination.x - destination.x);
+            piece_origin.y = origin.y - (piece_destination.y - destination.y);
+            piece_destination.x = destination.x;
+            piece_destination.y = destination.y;
+
+            graphic_texture_draw_pro(texture,
+                                     piece_source,
+                                     piece_destination,
+                                     piece_origin,
+                                     rotation,
+                                     tint);
+        }
+    }
 }

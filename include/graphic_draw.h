@@ -8,6 +8,7 @@
 #include "graphic_linalg.h"
 #include "graphic_geometry.h"
 #include "graphic_camera.h"
+#include "graphic_texture.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,19 @@ extern "C" {
  * graphic_mode2d_begin() that is world space; outside it, pixels with
  * the origin at the top left.
  */
+
+/*
+ * The texture shapes sample from. It defaults to the built in white
+ * 1x1, which is why an untextured shape comes out in its vertex
+ * colour. Point it at an atlas and every shape samples the middle of
+ * the given rectangle, so shapes and sprites end up in one draw call.
+ */
+void              graphic_draw_texture_set           (graphic_texture_t texture,
+                                                      rect_t            source);
+
+graphic_texture_t graphic_draw_texture_get           (void);
+
+rect_t            graphic_draw_texture_rectangle_get (void);
 
 /* ------------------------------------------------------------------ */
 /* points and lines                                                   */

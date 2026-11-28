@@ -20,24 +20,32 @@
  * geometry names slot 0 and multiplies its vertex colour by white.
  */
 
-#define MAX_TEXTURES    256
+#define MAX_TEXTURES            256
+#define SAMPLER_FILTER_COUNT    6
+#define SAMPLER_WRAP_COUNT      4
 
 struct texture_slot {
-    bool        used;
-    VkImage     image;
-    VkImageView view;
-    void       *allocation;       /* VmaAllocation */
-    VkFormat    vulkan_format;
-    bool        bgr_order;        /* the memory layout, not the view */
-    int         width;
-    int         height;
-    int         mipmaps;
-    int         format;           /* enum graphic_pixel_format */
+    bool            used;
+    VkImage         image;
+    VkImageView     view;
+    void           *allocation;       /* VmaAllocation */
+    VkDescriptorSet descriptor;
+    VkFormat        vulkan_format;
+    bool            bgr_order;        /* the memory layout, not the view */
+    int             filter;
+    int             wrap;
+    int             width;
+    int             height;
+    int             mipmaps;
+    int             format;           /* enum graphic_pixel_format */
 };
 
 static struct {
     VkDevice            device;
     VkPhysicalDevice    physical_device;
+    VkDescriptorPool    descriptor_pool;
+    VkSampler           samplers[SAMPLER_FILTER_COUNT][SAMPLER_WRAP_COUNT];
+    float               max_anisotropy;
     struct texture_slot slots            [MAX_TEXTURES];
     bool                ready;
 } textures;
@@ -129,6 +137,80 @@ static bool format_supported(VkFormat format, VkFormatFeatureFlags features)
 }
 
 /* ------------------------------------------------------------------ */
+/* samplers                                                           */
+/* ------------------------------------------------------------------ */
+
+static VkSampler sampler_get(int filter, int wrap)
+{
+    if (filter < 0 || filter >= SAMPLER_FILTER_COUNT)
+        filter = GRAPHIC_TEXTURE_FILTER_BILINEAR;
+    if (wrap < 0 || wrap >= SAMPLER_WRAP_COUNT)
+        wrap = GRAPHIC_TEXTURE_WRAP_REPEAT;
+
+    if (textures.samplers[filter][wrap] != VK_NULL_HANDLE)
+        return textures.samplers[filter][wrap];
+
+    VkSamplerCreateInfo info = { 0 };
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+
+    if (filter == GRAPHIC_TEXTURE_FILTER_POINT) {
+        info.magFilter  = VK_FILTER_NEAREST;
+        info.minFilter  = VK_FILTER_NEAREST;
+        info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    } else {
+        info.magFilter = VK_FILTER_LINEAR;
+        info.minFilter = VK_FILTER_LINEAR;
+        info.mipmapMode = (filter == GRAPHIC_TEXTURE_FILTER_BILINEAR) ?
+                          VK_SAMPLER_MIPMAP_MODE_NEAREST :
+
+                  VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    }
+
+    switch (wrap) {
+        case GRAPHIC_TEXTURE_WRAP_CLAMP:
+            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            break;
+        case GRAPHIC_TEXTURE_WRAP_MIRROR_REPEAT:
+            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+            break;
+        case GRAPHIC_TEXTURE_WRAP_MIRROR_CLAMP:
+            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            break;
+        default:
+            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            break;
+    }
+
+    info.addressModeV = info.addressModeU;
+    info.addressModeW = info.addressModeU;
+    info.borderColor  = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+    info.maxLod       = VK_LOD_CLAMP_NONE;
+
+    if (filter >= GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_4X &&
+        textures.max_anisotropy > 1.0f) {
+        float wanted = 4.0f;
+
+        if (filter == GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_8X)
+            wanted = 8.0f;
+        if (filter == GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_16X)
+            wanted = 16.0f;
+
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = (wanted < textures.max_anisotropy) ?
+                             wanted :
+                             textures.max_anisotropy;
+    }
+
+    VkSampler sampler;
+    if (vkCreateSampler(textures.device, &info, NULL, &sampler) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+
+    textures.samplers[filter][wrap] = sampler;
+
+    return sampler;
+}
+
+/* ------------------------------------------------------------------ */
 /* slots and descriptors                                              */
 /* ------------------------------------------------------------------ */
 
@@ -141,6 +223,40 @@ static int slot_allocate(void)
     }
 
     return -1;
+}
+
+static bool descriptor_write(int slot)
+{
+    struct texture_slot *entry = &textures.slots[slot];
+
+    VkSampler sampler = sampler_get(entry->filter, entry->wrap);
+    if (sampler == VK_NULL_HANDLE)
+        return false;
+
+    VkDescriptorImageInfo image = { 0 };
+    image.sampler     = sampler;
+    image.imageView   = entry->view;
+    image.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet write = { 0 };
+    write.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet          = entry->descriptor;
+    write.dstBinding      = 0;
+    write.descriptorCount = 1;
+    write.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo      = &image;
+
+    vkUpdateDescriptorSets(textures.device, 1, &write, 0, NULL);
+
+    return true;
+}
+
+void *graphic_texture_descriptor_get(unsigned int texture_id)
+{
+    if (texture_id >= MAX_TEXTURES || !textures.slots[texture_id].used)
+        return (void *)textures.slots[0].descriptor;
+
+    return (void *)textures.slots[texture_id].descriptor;
 }
 
 /* ------------------------------------------------------------------ */
@@ -312,6 +428,8 @@ static graphic_texture_t texture_create(graphic_image_t image,
     entry->mipmaps       = levels;
     entry->format        = source.format;
     entry->vulkan_format = vulkan_format;
+    entry->filter        = GRAPHIC_TEXTURE_FILTER_BILINEAR;
+    entry->wrap          = GRAPHIC_TEXTURE_WRAP_REPEAT;
 
     VkImageCreateInfo image_info = { 0 };
     image_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -357,6 +475,23 @@ static graphic_texture_t texture_create(graphic_image_t image,
         return texture;
     }
 
+    VkDescriptorSetLayout layout = graphic_pipeline_descriptor_layout_get();
+
+    VkDescriptorSetAllocateInfo allocate = { 0 };
+    allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocate.descriptorPool     = textures.descriptor_pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts        = &layout;
+
+    if (vkAllocateDescriptorSets(textures.device,
+                                 &allocate,
+                                 &entry->descriptor) != VK_SUCCESS) {
+        vkDestroyImageView(textures.device, entry->view, NULL);
+        graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+        graphic_image_free(source);
+        return texture;
+    }
+
     entry->used = true;
 
     if (!pixels_upload(slot,
@@ -365,7 +500,7 @@ static graphic_texture_t texture_create(graphic_image_t image,
                        0,
                        source.width,
                        source.height,
-                       levels > 1)) {
+                       levels > 1) || !descriptor_write(slot)) {
         entry->used = false;
         vkDestroyImageView(textures.device, entry->view, NULL);
         graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
@@ -396,6 +531,33 @@ bool graphic_texture_system_init(void)
     textures.physical_device = (VkPhysicalDevice)graphic_backend_physical_device_get();
 
     if (textures.device == VK_NULL_HANDLE)
+        return false;
+
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(textures.physical_device, &properties);
+    textures.max_anisotropy = properties.limits.maxSamplerAnisotropy;
+
+    /* the device enables the feature exactly when it is supported */
+    VkPhysicalDeviceFeatures features;
+    vkGetPhysicalDeviceFeatures(textures.physical_device, &features);
+    if (!features.samplerAnisotropy)
+        textures.max_anisotropy = 1.0f;
+
+    VkDescriptorPoolSize size = { 0 };
+    size.type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    size.descriptorCount = MAX_TEXTURES;
+
+    VkDescriptorPoolCreateInfo pool_info = { 0 };
+    pool_info.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets       = MAX_TEXTURES;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes    = &size;
+    pool_info.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+
+    if (vkCreateDescriptorPool(textures.device,
+                               &pool_info,
+                               NULL,
+                               &textures.descriptor_pool) != VK_SUCCESS)
         return false;
 
     textures.ready = true;
@@ -439,6 +601,15 @@ void graphic_texture_system_shutdown(void)
 
         entry->used = false;
     }
+
+    for (int i = 0; i < SAMPLER_FILTER_COUNT; i++)
+        for (int j = 0; j < SAMPLER_WRAP_COUNT; j++)
+            if (textures.samplers[i][j] != VK_NULL_HANDLE)
+                vkDestroySampler(textures.device,
+                                 textures.samplers[i][j],
+                                 NULL);
+
+    vkDestroyDescriptorPool(textures.device, textures.descriptor_pool, NULL);
 
     textures.ready = false;
 }
@@ -498,6 +669,11 @@ void graphic_texture_free(graphic_texture_t texture)
      * nothing outside a streaming workload.
      */
     vkDeviceWaitIdle(textures.device);
+
+    vkFreeDescriptorSets(textures.device,
+                         textures.descriptor_pool,
+                         1,
+                         &entry->descriptor);
 
     vkDestroyImageView(textures.device, entry->view, NULL);
     graphic_gpu_image_raw_destroy(entry->image, entry->allocation);

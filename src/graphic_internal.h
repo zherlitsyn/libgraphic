@@ -32,6 +32,7 @@ struct graphic_draw_call {
     uint32_t vertex_offset;
     uint32_t vertex_count;
     uint32_t index_count;    /* non zero only for GRAPHIC_DRAW_QUADS */
+    uint32_t texture_id;
     bool     depth_test;
     int      blend_mode;     /* enum graphic_blend_mode */
     bool     scissor;
@@ -53,6 +54,8 @@ void graphic_batch_view_set(mat4_t view);
 void graphic_batch_projection_set(mat4_t projection);
 
 void graphic_batch_depth_test_set(bool enabled);
+
+void graphic_batch_texture_set(unsigned int texture_id);
 
 mat4_t graphic_batch_view_projection_get(void);
 
@@ -90,5 +93,8 @@ void graphic_input_mouse_wheel_inject(vec2_t motion);
 bool graphic_texture_system_init     (void);
 
 void graphic_texture_system_shutdown (void);
+
+/* the VkDescriptorSet for a texture handle, as an opaque pointer */
+void *graphic_texture_descriptor_get(unsigned int texture_id);
 
 #endif /* GRAPHIC_INTERNAL_H */

@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +80,7 @@ struct graphic_backend {
     bool              swapchain_dirty;
     VkPipeline        pipeline_bound;
     VkRect2D          scissor_bound;
+    unsigned int      texture_bound;
     bool              swapchain_ready; /* window image already transitioned */
     VkExtent2D        render_extent;   /* of the block being recorded */
 
@@ -358,6 +360,16 @@ static bool device_create(void)
     VkPhysicalDeviceFeatures2 features = { 0 };
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features.pNext = &features13;
+
+    /*
+     * Anisotropic filtering is optional hardware, switched on whenever
+     * it is there. A sampler asking for it without the feature enabled
+     * is invalid even on a device that has it, so the texture module
+     * checks the same flag before it does.
+     */
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(backend.physical_device, &supported);
+    features.features.samplerAnisotropy = supported.samplerAnisotropy;
 
     const char *extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     VkDeviceCreateInfo info = { 0 };
@@ -991,6 +1003,7 @@ bool graphic_backend_frame_begin(struct graphic_vertex **vertices,
 
     backend.frame_active    = true;
     backend.swapchain_ready = false;
+    backend.texture_bound   = UINT_MAX;
     backend.pipeline_bound  = VK_NULL_HANDLE;
 
     memset(&backend.scissor_bound, 0, sizeof(backend.scissor_bound));
@@ -1126,6 +1139,7 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
 
     /* a new block invalidates everything bound in the previous one */
     backend.pipeline_bound = VK_NULL_HANDLE;
+    backend.texture_bound  = UINT_MAX;
 }
 
 static void rendering_end(VkCommandBuffer command_buffer,
@@ -1254,6 +1268,29 @@ void graphic_backend_draw_calls_record(const struct graphic_draw_call *calls,
                               VK_PIPELINE_BIND_POINT_GRAPHICS,
                               pipeline);
             backend.pipeline_bound = pipeline;
+
+            /*
+             * A new pipeline may use a different layout,
+             * so the texture set has to be bound again.
+             */
+            backend.texture_bound = UINT_MAX;
+        }
+
+        if (call->texture_id != backend.texture_bound) {
+            VkDescriptorSet set = (VkDescriptorSet)
+                graphic_texture_descriptor_get(call->texture_id);
+
+            if (set != VK_NULL_HANDLE) {
+                vkCmdBindDescriptorSets(command_buffer,
+                                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        layout,
+                                        0,
+                                        1,
+                                        &set,
+                                        0,
+                                        NULL);
+                backend.texture_bound = call->texture_id;
+            }
         }
 
         vkCmdSetDepthTestEnable(command_buffer,

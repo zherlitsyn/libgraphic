@@ -25,8 +25,9 @@ enum graphic_pipeline_slot {
 };
 
 struct graphic_pipeline_state {
-    VkDevice         device;
-    VkPipelineLayout layout;
+    VkDevice              device;
+    VkPipelineLayout      layout;
+    VkDescriptorSetLayout descriptor_layout;
 
     /*
      * Blending is pipeline state in Vulkan 1.3 core, so the table is
@@ -63,6 +64,23 @@ static VkShaderModule shader_module_create(const uint32_t *code,
 
 static bool layout_create(void)
 {
+    VkDescriptorSetLayoutBinding binding = { 0 };
+    binding.binding         = 0;
+    binding.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo descriptor_info = { 0 };
+    descriptor_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    descriptor_info.bindingCount = 1;
+    descriptor_info.pBindings    = &binding;
+
+    if (vkCreateDescriptorSetLayout(pipeline_state.device,
+                                    &descriptor_info,
+                                    NULL,
+                                    &pipeline_state.descriptor_layout) != VK_SUCCESS)
+        return false;
+
     VkPushConstantRange range = { 0 };
     range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     range.offset     = 0;
@@ -70,6 +88,8 @@ static bool layout_create(void)
 
     VkPipelineLayoutCreateInfo info = { 0 };
     info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    info.setLayoutCount         = 1;
+    info.pSetLayouts            = &pipeline_state.descriptor_layout;
     info.pushConstantRangeCount = 1;
     info.pPushConstantRanges    = &range;
 
@@ -278,6 +298,11 @@ static bool pipeline_create(VkPrimitiveTopology topology,
                                 out);
 }
 
+VkDescriptorSetLayout graphic_pipeline_descriptor_layout_get(void)
+{
+    return pipeline_state.descriptor_layout;
+}
+
 bool graphic_pipeline_blend_mode_prepare(int blend_mode)
 {
     static const VkPrimitiveTopology topology[] = {
@@ -391,6 +416,11 @@ void graphic_pipeline_shutdown(void)
         vkDestroyPipelineLayout(pipeline_state.device,
                                 pipeline_state.layout,
                                 NULL);
+
+    if (pipeline_state.descriptor_layout != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(pipeline_state.device,
+                                     pipeline_state.descriptor_layout,
+                                     NULL);
 
     pipeline_state.device = VK_NULL_HANDLE;
 }

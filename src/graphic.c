@@ -25,7 +25,8 @@ struct graphic_batch_state {
     mat4_t                   view_projection;
     uint32_t                 view_projection_generation;
     bool                     depth_test;
-    int blend_mode;
+    int                      blend_mode;
+    unsigned int             texture_id;
 
     bool                     scissor;
     int                      scissor_x;
@@ -52,6 +53,7 @@ struct graphic_batch_state {
     uint32_t                 draw_call_generation;
 
     bool                     inside_begin;
+    uint32_t                 begin_vertex_count;   /* vertex_count at graphic_begin */
     int                      mode;
 };
 
@@ -91,6 +93,7 @@ static struct graphic_draw_call *draw_call_open(int mode)
         if (call->mode                 == mode                 &&
             call->depth_test           == batch.depth_test     &&
             call->blend_mode           == batch.blend_mode     &&
+            call->texture_id           == batch.texture_id &&
             call->scissor              == batch.scissor        &&
             call->scissor_x            == batch.scissor_x      &&
             call->scissor_y            == batch.scissor_y      &&
@@ -108,6 +111,7 @@ static struct graphic_draw_call *draw_call_open(int mode)
     call->vertex_offset   = batch.vertex_count;
     call->vertex_count    = 0;
     call->index_count     = 0;
+    call->texture_id      = batch.texture_id;
     call->depth_test      = batch.depth_test;
     call->blend_mode      = batch.blend_mode;
     call->scissor         = batch.scissor;
@@ -153,6 +157,7 @@ void graphic_batch_frame_begin(struct graphic_vertex *mapped, uint32_t capacity)
     batch.texcoord[1] = 0.0f;
 
     batch.blend_mode = GRAPHIC_BLEND_ALPHA;
+    batch.texture_id = 0;
     batch.scissor    = false;
 }
 
@@ -182,6 +187,39 @@ void graphic_batch_projection_set(mat4_t projection)
 void graphic_batch_depth_test_set(bool enabled)
 {
     batch.depth_test = enabled;
+}
+
+/*
+ * A texture change takes effect at the next graphic_begin(), and the
+ * vertices keep going into the same buffer, so an atlas still costs
+ * one submit however many sprites come out of it.
+ *
+ * Shapes name their texture just after graphic_begin(), before their
+ * first vertex, when the begin has already opened or extended a draw
+ * call for the old texture. While no vertex is in, the call is opened
+ * again so the change applies to this primitive and not only from the
+ * next one on. An empty call opened by this begin is given back
+ * first, or it would sit in the table and stop later calls merging.
+ */
+void graphic_batch_texture_set(unsigned int texture_id)
+{
+    struct graphic_draw_call *call;
+
+    if (texture_id == batch.texture_id)
+        return;
+
+    batch.texture_id = texture_id;
+
+    if (!batch.inside_begin ||
+        batch.draw_call_count == 0 ||
+        batch.vertex_count != batch.begin_vertex_count)
+        return;
+
+    call = &batch.draw_calls[batch.draw_call_count - 1];
+    if (call->vertex_count == 0)
+        batch.draw_call_count--;
+
+    draw_call_open(batch.mode);
 }
 
 mat4_t graphic_batch_view_projection_get(void)
@@ -349,8 +387,9 @@ void graphic_begin(int mode)
     if (batch.inside_begin)
         graphic_end();
 
-    batch.mode = mode;
-    batch.inside_begin = true;
+    batch.mode               = mode;
+    batch.inside_begin       = true;
+    batch.begin_vertex_count = batch.vertex_count;
 
     draw_call_open(mode);
 }
