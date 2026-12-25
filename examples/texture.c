@@ -61,6 +61,8 @@ static graphic_image_t atlas_build(void)
 
 int main(void)
 {
+    int filter = GRAPHIC_TEXTURE_FILTER_BILINEAR;
+
     graphic_window_flags_set(GRAPHIC_WINDOW_RESIZABLE |
                              GRAPHIC_WINDOW_VSYNC     |
                              GRAPHIC_WINDOW_VALIDATION);
@@ -96,9 +98,18 @@ int main(void)
 
     graphic_fps_target_set(60);
 
+    printf("space cycles the filter, the panel follows the pointer\n");
+
     while (!graphic_window_should_close()) {
         float  time    = (float)graphic_time_get();
         vec2_t pointer = graphic_mouse_position_get();
+
+        if (graphic_is_key_pressed(GRAPHIC_KEY_SPACE)) {
+            filter = (filter +
+                      1) % (GRAPHIC_TEXTURE_FILTER_ANISOTROPIC_16X + 1);
+            graphic_texture_filter_set(texture, filter);
+            printf("filter %d\n", filter);
+        }
 
         graphic_drawing_begin();
 

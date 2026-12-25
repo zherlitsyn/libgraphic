@@ -1114,7 +1114,7 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
 
     /*
      * Negative height flips Vulkan's Y down NDC back to Y up, which
-     * keeps graphic_math.c free of any flip and makes counter
+     * keeps graphic_linalg.c free of any flip and makes counter
      * clockwise winding the front face. Render targets use the same
      * convention, so their contents are not stored upside down.
      */

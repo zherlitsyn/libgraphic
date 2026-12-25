@@ -81,8 +81,23 @@ bool graphic_texture_is_valid(graphic_texture_t texture);
 
 void graphic_texture_free(graphic_texture_t texture);
 
+/* pixels must match the texture format and cover the whole surface */
+void graphic_texture_update     (graphic_texture_t texture, const void *pixels);
+
+void graphic_texture_update_rec (graphic_texture_t texture,
+                                 rect_t            rectangle,
+                                 const void       *pixels);
+
 /* reads pixels back from the GPU, which stalls until the queue drains */
-graphic_image_t graphic_image_load_from_texture(graphic_texture_t texture);
+graphic_image_t graphic_image_load_from_texture  (graphic_texture_t texture);
+
+void            graphic_texture_generate_mipmaps (graphic_texture_t *texture);
+
+void            graphic_texture_filter_set       (graphic_texture_t texture,
+                                                  int               filter);
+
+void            graphic_texture_wrap_set         (graphic_texture_t texture,
+                                                  int               wrap);
 
 /* ------------------------------------------------------------------ */
 /* drawing                                                             */

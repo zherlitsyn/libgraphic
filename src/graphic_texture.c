@@ -298,6 +298,91 @@ static void image_barrier(VkCommandBuffer       command_buffer,
     vkCmdPipelineBarrier2(command_buffer, &dependency);
 }
 
+/*
+ * Each level is blitted from the one above, so every step needs the
+ * source moved to TRANSFER_SRC first. The whole chain ends up in
+ * SHADER_READ_ONLY.
+ *
+ * Level 0 was written by a copy and every other level by a blit, so
+ * the barriers wait on all transfer work rather than naming one stage.
+ * Naming the copy alone let each blit race the one before it.
+ */
+static void mipmaps_generate(VkCommandBuffer command_buffer,
+                             VkImage         image,
+                             int             width,
+                             int             height,
+                             int             levels)
+{
+    int level;
+    int mip_width  = width;
+    int mip_height = height;
+
+    for (level = 1; level < levels; level++) {
+        VkImageBlit blit        = { 0 };
+        int         next_width  = (mip_width > 1) ? mip_width / 2 : 1;
+        int         next_height = (mip_height > 1) ? mip_height / 2 : 1;
+
+        image_barrier(command_buffer,
+                      image,
+                      (uint32_t)(level - 1),
+                      1,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_BLIT_BIT,
+                      VK_ACCESS_2_TRANSFER_READ_BIT);
+
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.mipLevel   = (uint32_t)(level - 1);
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets[1].x           = mip_width;
+        blit.srcOffsets[1].y           = mip_height;
+        blit.srcOffsets[1].z           = 1;
+
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.mipLevel   = (uint32_t)level;
+        blit.dstSubresource.layerCount = 1;
+        blit.dstOffsets[1].x           = next_width;
+        blit.dstOffsets[1].y           = next_height;
+        blit.dstOffsets[1].z           = 1;
+
+        vkCmdBlitImage(command_buffer,
+                       image,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1,
+                       &blit,
+                       VK_FILTER_LINEAR);
+
+        image_barrier(command_buffer,
+                      image,
+                      (uint32_t)(level - 1),
+                      1,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_BLIT_BIT,
+                      VK_ACCESS_2_TRANSFER_READ_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+        mip_width  = next_width;
+        mip_height = next_height;
+    }
+
+    image_barrier(command_buffer,
+                  image,
+                  (uint32_t)(levels - 1),
+                  1,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
 static bool pixels_upload(int         slot,
                           const void *pixels,
                           int         x,
@@ -368,16 +453,24 @@ static bool pixels_upload(int         slot,
                            1,
                            &region);
 
-    image_barrier(command_buffer,
-                  entry->image,
-                  0,
-                  (uint32_t)entry->mipmaps,
-                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COPY_BIT,
-                  VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (build_mipmaps && entry->mipmaps > 1) {
+        mipmaps_generate(command_buffer,
+                         entry->image,
+                         entry->width,
+                         entry->height,
+                         entry->mipmaps);
+    } else {
+        image_barrier(command_buffer,
+                      entry->image,
+                      0,
+                      (uint32_t)entry->mipmaps,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+                      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
 
     graphic_backend_command_once_end(command_buffer);
     graphic_buffer_destroy(&staging);
@@ -389,11 +482,30 @@ static bool pixels_upload(int         slot,
 /* creation                                                           */
 /* ------------------------------------------------------------------ */
 
+static int mip_levels_get(int width, int height)
+{
+    int levels = 1;
+
+    while (width > 1 || height > 1) {
+        width  /= 2;
+        height /= 2;
+        if (width < 1)
+            width = 1;
+        if (height < 1)
+            height = 1;
+        levels++;
+    }
+
+    return levels;
+}
+
 static graphic_texture_t texture_create(graphic_image_t image,
                                         bool            want_mipmaps)
 {
     graphic_texture_t texture = { 0, 0, 0, 0, 0 };
     int               levels  = 1;
+    VkFormatFeatureFlags blit_features;
+    bool can_blit;
 
     if (!textures.ready || !graphic_image_is_valid(image))
         return texture;
@@ -420,6 +532,19 @@ static graphic_texture_t texture_create(graphic_image_t image,
         vulkan_format = VK_FORMAT_R8G8B8A8_UNORM;
     }
 
+    /*
+     * Mipmaps are produced by blitting, which the format has to
+     * support filtering for. Where it does not, the texture simply
+     * has one level instead of failing to load.
+     */
+    blit_features = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                    VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    can_blit = format_supported(vulkan_format, blit_features);
+
+    if (want_mipmaps && can_blit)
+        levels = mip_levels_get(source.width, source.height);
+
     struct texture_slot *entry = &textures.slots[slot];
     memset(entry, 0, sizeof(*entry));
 
@@ -442,7 +567,7 @@ static graphic_texture_t texture_create(graphic_image_t image,
     image_info.arrayLayers   = 1;
     image_info.samples       = VK_SAMPLE_COUNT_1_BIT;
     image_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
-    /* TRANSFER_SRC as well, so that the texture can be read back */
+    /* TRANSFER_SRC as well, because generating mips reads it back */
     image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -679,6 +804,150 @@ void graphic_texture_free(graphic_texture_t texture)
     graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
 
     memset(entry, 0, sizeof(*entry));
+}
+
+void graphic_texture_update(graphic_texture_t texture, const void *pixels)
+{
+    struct texture_slot *entry;
+
+    if (!textures.ready || texture.id == 0 || texture.id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture.id];
+    if (!entry->used)
+        return;
+
+    vkDeviceWaitIdle(textures.device);
+    pixels_upload((int)texture.id,
+                  pixels,
+                  0,
+                  0,
+                  entry->width,
+                  entry->height,
+                  entry->mipmaps > 1);
+}
+
+void graphic_texture_update_rec(graphic_texture_t texture,
+                                rect_t            rectangle,
+                                const void       *pixels)
+{
+    struct texture_slot *entry;
+    int                  width  = (int)rectangle.width;
+    int                  height = (int)rectangle.height;
+
+    if (!textures.ready || texture.id == 0 || texture.id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture.id];
+    if (!entry->used || width <= 0 || height <= 0)
+        return;
+
+    /*
+     * The pixels are laid out for exactly this rectangle, so it can
+     * be neither clipped nor moved; one that leaves the texture is
+     * refused, as a copy outside the image is invalid in Vulkan.
+     */
+    if (rectangle.x < 0.0f ||
+        rectangle.y < 0.0f ||
+        (int)rectangle.x + width > entry->width ||
+        (int)rectangle.y + height > entry->height)
+        return;
+
+    /*
+     * A partial update cannot regenerate the mip chain from one
+     * region, so the lower levels are left stale. Call
+     * graphic_texture_generate_mipmaps() afterwards if they matter.
+     */
+    vkDeviceWaitIdle(textures.device);
+    pixels_upload((int)texture.id,
+                  pixels,
+                  (int)rectangle.x,
+                  (int)rectangle.y,
+                  width,
+                  height,
+                  false);
+}
+
+void graphic_texture_generate_mipmaps(graphic_texture_t *texture)
+{
+    struct texture_slot *entry;
+    VkCommandBuffer      command_buffer;
+
+    if (texture == NULL ||
+        !textures.ready ||
+        texture->id == 0 ||
+        texture->id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture->id];
+    if (!entry->used || entry->mipmaps <= 1)
+        return;
+
+    vkDeviceWaitIdle(textures.device);
+
+    command_buffer = (VkCommandBuffer)graphic_backend_command_once_begin();
+    if (command_buffer == VK_NULL_HANDLE)
+        return;
+
+    /*
+     * Every level, not only the first: the blits write the lower
+     * levels, which are sitting in SHADER_READ_ONLY until now.
+     */
+    image_barrier(command_buffer,
+                  entry->image,
+                  0,
+                  (uint32_t)entry->mipmaps,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    mipmaps_generate(command_buffer,
+                     entry->image,
+                     entry->width,
+                     entry->height,
+                     entry->mipmaps);
+
+    graphic_backend_command_once_end(command_buffer);
+
+    texture->mipmaps = entry->mipmaps;
+}
+
+void graphic_texture_filter_set(graphic_texture_t texture, int filter)
+{
+    struct texture_slot *entry;
+
+    if (!textures.ready || texture.id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture.id];
+    if (texture.id != 0 && !entry->used)
+        return;
+
+    /* the descriptor may be in use by a frame in flight */
+    vkDeviceWaitIdle(textures.device);
+
+    entry->filter = filter;
+    descriptor_write((int)texture.id);
+}
+
+void graphic_texture_wrap_set(graphic_texture_t texture, int wrap)
+{
+    struct texture_slot *entry;
+
+    if (!textures.ready || texture.id >= MAX_TEXTURES)
+        return;
+
+    entry = &textures.slots[texture.id];
+    if (texture.id != 0 && !entry->used)
+        return;
+
+    vkDeviceWaitIdle(textures.device);
+
+    entry->wrap = wrap;
+    descriptor_write((int)texture.id);
 }
 
 /* ------------------------------------------------------------------ */

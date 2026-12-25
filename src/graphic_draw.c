@@ -238,11 +238,9 @@ void graphic_draw_line_strip(const vec2_t   *points,
 }
 
 /*
- * A wire as node editors draw it, and as raylib's DrawLineBezier()
- * does: x moves evenly while y eases in and out cubically, so the curve
- * leaves and arrives level. The first version here was a quadratic
- * Bezier bent towards the start's height, level at one end only, while
- * its comment claimed to match raylib.
+ * A wire as node editors draw it: x moves evenly while y eases in and
+ * out cubically, so the curve leaves and arrives level. A quadratic
+ * Bezier bent towards the start's height would be level at one end only.
  */
 void graphic_draw_line_bezier(vec2_t          start,
                               vec2_t          end,
@@ -1533,8 +1531,8 @@ void graphic_draw_spline_linear(const vec2_t   *points,
 /*
  * A B-spline passes near its control points, not through them: each
  * segment takes four in a row and runs close to the middle two, so the
- * curve begins near the second point and ends near the one before last,
- * as raylib's does. Giving the first and the last point three times
+ * curve begins near the second point and ends near the one before last.
+ * Giving the first and the last point three times
  * lands the curve exactly on them, leaving and arriving straight.
  */
 void graphic_draw_spline_basis(const vec2_t   *points,
@@ -1569,7 +1567,7 @@ void graphic_draw_spline_catmull_rom(const vec2_t   *points,
                             color);
 }
 
-/* points alternate between on curve and control, as raylib expects */
+/* Points alternate between on-curve and control positions. */
 void graphic_draw_spline_bezier_quadratic(const vec2_t  *points,
                                           int            point_count,
                                           float          thick,

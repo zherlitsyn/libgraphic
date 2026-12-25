@@ -293,7 +293,7 @@ graphic_color_t graphic_color_contrast(graphic_color_t color, float contrast)
 
 /*
  * Porter-Duff source over destination, with the result divided by its
- * own alpha, as raylib's ColorAlphaBlend() does. Over an opaque
+ * own alpha. Over an opaque
  * destination that is exactly what the alpha blend pipeline writes;
  * over a translucent one the pipeline, which never divides, differs.
  */
