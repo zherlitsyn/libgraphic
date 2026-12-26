@@ -27,6 +27,7 @@ struct graphic_batch_state {
     bool                     depth_test;
     int                      blend_mode;
     unsigned int             texture_id;
+    unsigned int target_id;
 
     bool                     scissor;
     int                      scissor_x;
@@ -94,6 +95,7 @@ static struct graphic_draw_call *draw_call_open(int mode)
             call->depth_test           == batch.depth_test     &&
             call->blend_mode           == batch.blend_mode     &&
             call->texture_id           == batch.texture_id &&
+            call->target_id            == batch.target_id &&
             call->scissor              == batch.scissor        &&
             call->scissor_x            == batch.scissor_x      &&
             call->scissor_y            == batch.scissor_y      &&
@@ -112,6 +114,8 @@ static struct graphic_draw_call *draw_call_open(int mode)
     call->vertex_count    = 0;
     call->index_count     = 0;
     call->texture_id      = batch.texture_id;
+    call->target_id       = batch.target_id;
+    call->clear           = false;
     call->depth_test      = batch.depth_test;
     call->blend_mode      = batch.blend_mode;
     call->scissor         = batch.scissor;
@@ -158,6 +162,7 @@ void graphic_batch_frame_begin(struct graphic_vertex *mapped, uint32_t capacity)
 
     batch.blend_mode = GRAPHIC_BLEND_ALPHA;
     batch.texture_id = 0;
+    batch.target_id  = 0;
     batch.scissor    = false;
 }
 
@@ -222,6 +227,19 @@ void graphic_batch_texture_set(unsigned int texture_id)
     draw_call_open(batch.mode);
 }
 
+/*
+ * Switching target cannot merge with the open draw call, so the next
+ * graphic_begin() starts a new one. The backend reads the change and
+ * ends one rendering block to start another.
+ */
+void graphic_batch_target_set(unsigned int target_id)
+{
+    if (batch.inside_begin)
+        graphic_end();
+
+    batch.target_id = target_id;
+}
+
 mat4_t graphic_batch_view_projection_get(void)
 {
     return batch.view_projection;
@@ -230,6 +248,36 @@ mat4_t graphic_batch_view_projection_get(void)
 bool graphic_batch_depth_test_get(void)
 {
     return batch.depth_test;
+}
+
+/*
+ * A clear is recorded as a draw call with no vertices. That keeps one
+ * ordered stream of work instead of a second list the backend would
+ * have to interleave, and it means clearing with nothing drawn
+ * afterwards still clears.
+ */
+void graphic_batch_clear_request(graphic_color_t color)
+{
+    struct graphic_draw_call *call;
+
+    if (batch.inside_begin)
+        graphic_end();
+
+    if (batch.draw_call_count >= GRAPHIC_MAX_DRAW_CALLS)
+        return;
+
+    call = &batch.draw_calls[batch.draw_call_count++];
+    memset(call, 0, sizeof(*call));
+
+    call->mode            = GRAPHIC_DRAW_TRIANGLES;
+    call->vertex_offset   = batch.vertex_count;
+    call->target_id       = batch.target_id;
+    call->clear           = true;
+    call->clear_color     = color;
+    call->view_projection = batch.view_projection;
+
+    /* force the next graphic_begin to open its own call */
+    batch.draw_call_generation = batch.view_projection_generation - 1u;
 }
 
 /* ------------------------------------------------------------------ */

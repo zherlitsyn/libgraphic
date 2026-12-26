@@ -227,7 +227,7 @@ if(GRAPHIC_BUILD_EXAMPLES)
     set_target_properties(image PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-    foreach(example window cube input camera2d shapes texture)
+    foreach(example window cube input camera2d shapes texture render_texture)
         add_executable(${example} examples/${example}.c)
         target_link_libraries(${example} PRIVATE graphic)
         set_target_properties(${example} PROPERTIES

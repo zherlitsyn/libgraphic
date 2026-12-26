@@ -82,6 +82,8 @@ struct graphic_backend {
     VkRect2D          scissor_bound;
     unsigned int      texture_bound;
     bool              swapchain_ready; /* window image already transitioned */
+    bool              swapchain_readable; /* images allow TRANSFER_SRC */
+    VkBuffer          screen_copy; /* copy the window here at frame end */
     VkExtent2D        render_extent;   /* of the block being recorded */
 
     bool              vsync;
@@ -500,6 +502,14 @@ static bool swapchain_create(void)
     info.imageExtent      = backend.swapchain_extent;
     info.imageArrayLayers = 1;
     info.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    /*
+     * Reading the window back is a copy out of the swapchain image,
+     * and a copy needs TRANSFER_SRC. Only COLOR_ATTACHMENT is
+     * guaranteed, so without it the window simply cannot be read.
+     */
+    if (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.preTransform     = capabilities.currentTransform;
     info.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     info.presentMode      = present_mode_pick();
@@ -523,6 +533,8 @@ static bool swapchain_create(void)
         return false;
 
     backend.swapchain_format      = format.format;
+    backend.swapchain_readable = (info.imageUsage &
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     backend.swapchain_image_count = GRAPHIC_MAX_SWAPCHAIN_IMAGES;
     vkGetSwapchainImagesKHR(backend.device,
                             backend.swapchain,
@@ -861,6 +873,34 @@ void graphic_backend_command_once_end(void *handle)
                          &command_buffer);
 }
 
+/*
+ * Once presented, a swapchain image belongs to the presentation engine
+ * until it is acquired again, and what it holds by then is undefined.
+ * The window can therefore only be read while its frame is still
+ * being recorded: the copy goes into the frame's own command buffer,
+ * after the last draw and before the present barrier.
+ */
+bool graphic_backend_screen_get(uint32_t *width,
+                                uint32_t *height,
+                                bool     *bgr_order)
+{
+    if (!backend.frame_active || !backend.swapchain_readable)
+        return false;
+
+    *width  = backend.swapchain_extent.width;
+    *height = backend.swapchain_extent.height;
+    *bgr_order = backend.swapchain_format == VK_FORMAT_B8G8R8A8_UNORM ||
+                 backend.swapchain_format == VK_FORMAT_B8G8R8A8_SRGB;
+
+    return true;
+}
+
+void graphic_backend_screen_copy_request(const struct graphic_buffer *buffer)
+{
+    if (backend.frame_active)
+        backend.screen_copy = buffer->handle;
+}
+
 /* ------------------------------------------------------------------ */
 /* barriers                                                            */
 /* ------------------------------------------------------------------ */
@@ -1019,13 +1059,16 @@ bool graphic_backend_frame_begin(struct graphic_vertex **vertices,
 /* ------------------------------------------------------------------ */
 
 /*
- * Opens the rendering block the frame draws into. The window is target
- * 0, and so far the only target there is.
+ * One rendering block per contiguous run of draw calls sharing a
+ * target. The window is target 0; anything else is a render texture,
+ * whose colour attachment has to be moved out of the layout the
+ * fragment shader reads it in and back again afterwards.
  */
 static void rendering_begin(VkCommandBuffer   command_buffer,
                             uint32_t          target_id,
                             bool              clear,
-                            VkClearColorValue clear_color)
+                            VkClearColorValue clear_color,
+                            bool              keep)
 {
     VkExtent2D  extent;
     VkImageView color_view;
@@ -1039,8 +1082,8 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
         /*
          * UNDEFINED as the old layout says the previous contents
          * are not needed, which lets a tiled GPU skip loading the
-         * tile. Only correct because the first block always
-         * clears.
+         * tile. Only correct because the window's first block in
+         * a frame always clears.
          */
         if (!backend.swapchain_ready) {
             /*
@@ -1079,8 +1122,27 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
             backend.swapchain_ready = true;
         }
     } else {
-        return; /* only the window can be drawn into so far */
+        uint32_t width  = 0;
+        uint32_t height = 0;
+
+        if (!graphic_texture_target_size_get(target_id, &width, &height))
+            return;
+
+        extent.width  = width;
+        extent.height = height;
+        color_view = (VkImageView)
+            graphic_texture_target_color_view_get(target_id);
+        depth_view = (VkImageView)
+            graphic_texture_target_depth_view_get(target_id);
+
+        graphic_texture_target_layout_prepare(command_buffer,
+                                              target_id,
+                                              true,
+                                              !clear);
     }
+
+    if (color_view == VK_NULL_HANDLE)
+        return;
 
     VkRenderingAttachmentInfo color = { 0 };
     color.sType            = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1097,8 +1159,9 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
     depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth.loadOp      = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR :
                                 VK_ATTACHMENT_LOAD_OP_LOAD;
-    /* nothing reads depth after the frame, so do not write it back */
-    depth.storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    /* stored only when a later block will load it again */
+    depth.storeOp = (keep || target_id != 0) ? VK_ATTACHMENT_STORE_OP_STORE :
+            VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.clearValue.depthStencil.depth = 1.0f;
 
     VkRenderingInfo rendering = { 0 };
@@ -1146,6 +1209,41 @@ static void rendering_end(VkCommandBuffer command_buffer,
                           uint32_t        target_id)
 {
     vkCmdEndRendering(command_buffer);
+
+    /* hand the target back to the fragment shader so it can be drawn */
+    if (target_id != 0)
+        graphic_texture_target_layout_prepare(command_buffer,
+                                              target_id,
+                                              false,
+                                              false);
+}
+
+/*
+ * Whether a later block of the frame draws into the same target again
+ * without clearing it first. Only then does the block that begins at
+ * calls[first] have to store what it leaves behind.
+ */
+static bool target_continued(const struct graphic_draw_call *calls,
+                             uint32_t                        count,
+                             uint32_t                        first)
+{
+    uint32_t target_id = calls[first].target_id;
+    bool     left      = false;
+    uint32_t i;
+
+    for (i = first + 1; i < count; i++) {
+        if (calls[i].target_id != target_id) {
+            left = true;
+            continue;
+        }
+
+        if (calls[i].clear)
+            return false;
+        if (left)
+            return true;
+    }
+
+    return false;
 }
 
 /*
@@ -1200,6 +1298,7 @@ void graphic_backend_draw_calls_record(const struct graphic_draw_call *calls,
 {
     struct graphic_frame *frame = &backend.frames[backend.frame_index];
     VkCommandBuffer command_buffer = frame->command_buffer;
+    uint32_t current_target = 0;
 
     if (!backend.frame_active)
         return;
@@ -1211,17 +1310,45 @@ void graphic_backend_draw_calls_record(const struct graphic_draw_call *calls,
         const struct graphic_draw_call *call = &calls[i];
         
         /*
-         * The first draw call opens the rendering block, which
-         * clears the window; everything after it draws into the
-         * same block.
+         * A change of target, or a clear, ends the current
+         * rendering block and opens a new one. A clear cannot
+         * be folded into a running block: loadOp only applies
+         * when the block begins. The window's first block
+         * clears whatever the frame asked for, because its
+         * image arrives with undefined contents.
          */
-        if (!rendering_active) {
-            rendering_begin(command_buffer, 0, true, backend.clear_color);
+        if (!rendering_active ||
+            call->target_id != current_target ||
+            call->clear) {
+            VkClearColorValue clear_color = backend.clear_color;
+
+            if (rendering_active)
+                rendering_end(command_buffer, current_target);
+
+            if (call->clear) {
+                clear_color.float32[0] = (float)call->clear_color.r / 255.0f;
+                clear_color.float32[1] = (float)call->clear_color.g / 255.0f;
+                clear_color.float32[2] = (float)call->clear_color.b / 255.0f;
+                clear_color.float32[3] = (float)call->clear_color.a / 255.0f;
+            }
+
+            rendering_begin(command_buffer,
+                            call->target_id,
+                            call->clear ||
+                            (call->target_id == 0 && !backend.swapchain_ready),
+                            clear_color,
+                            target_continued(calls, count, i));
+
+            current_target   = call->target_id;
             rendering_active = true;
 
             vkCmdSetFrontFace(command_buffer, VK_FRONT_FACE_COUNTER_CLOCKWISE);
             batch_buffers_bound = false;
         }
+
+        /* a clear carries no geometry of its own */
+        if (call->vertex_count == 0)
+            continue;
 
         VkPipeline pipeline;
         pipeline = graphic_pipeline_get(call->mode, call->blend_mode);
@@ -1350,19 +1477,88 @@ void graphic_backend_draw_calls_record(const struct graphic_draw_call *calls,
 
     /*
      * The window image has to reach PRESENT_SRC even on a frame that
-     * drew nothing, so an empty block is opened rather than skipped.
+     * drew nothing into it, so an empty block is opened rather than
+     * skipped. A window that has had its block is not opened again:
+     * that would load samples and depth nobody stored.
      */
-    if (!rendering_active) {
-        rendering_begin(command_buffer, 0, true, backend.clear_color);
-        rendering_active = true;
-    }
+    if (rendering_active)
+        rendering_end(command_buffer, current_target);
 
-    rendering_end(command_buffer, 0);
+    if (!backend.swapchain_ready) {
+        rendering_begin(command_buffer, 0, true, backend.clear_color, false);
+        rendering_end(command_buffer, 0);
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /* submit and present                                                  */
 /* ------------------------------------------------------------------ */
+
+/*
+ * The image goes back to COLOR_ATTACHMENT_OPTIMAL after the copy, so
+ * the present barrier stays the same whether or not the window was
+ * read. The extra transition is paid only on the frame being read.
+ */
+static void screen_copy_record(VkCommandBuffer command_buffer)
+{
+    VkImage image = backend.swapchain_images[backend.image_index];
+    VkBufferImageCopy region     = { 0 };
+    VkMemoryBarrier2  host       = { 0 };
+    VkDependencyInfo  dependency = { 0 };
+
+    image_barrier(command_buffer,
+                  image,
+                  VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COPY_BIT,
+                  VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width           = backend.swapchain_extent.width;
+    region.imageExtent.height          = backend.swapchain_extent.height;
+    region.imageExtent.depth           = 1;
+
+    vkCmdCopyImageToBuffer(command_buffer,
+                           image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           backend.screen_copy,
+                           1,
+                           &region);
+
+    /* a read needs only to finish before the layout changes again */
+    image_barrier(command_buffer,
+                  image,
+                  VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COPY_BIT,
+                  VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+    /*
+     * A fence only orders device accesses. The copy's writes still
+     * have to be made visible to the host, which waits on the fence
+     * and then reads the buffer.
+     */
+    host.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    host.srcStageMask  = VK_PIPELINE_STAGE_2_COPY_BIT;
+    host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    host.dstStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT;
+    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+
+    dependency.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers    = &host;
+
+    vkCmdPipelineBarrier2(command_buffer, &dependency);
+
+    backend.screen_copy = VK_NULL_HANDLE;
+}
 
 void graphic_backend_frame_end(void)
 {
@@ -1371,6 +1567,9 @@ void graphic_backend_frame_end(void)
 
     if (!backend.frame_active)
         return;
+
+    if (backend.screen_copy != VK_NULL_HANDLE)
+        screen_copy_record(command_buffer);
 
     image_barrier(command_buffer,
                   backend.swapchain_images[backend.image_index],

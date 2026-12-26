@@ -99,6 +99,16 @@ static bool layout_create(void)
                                   &pipeline_state.layout) == VK_SUCCESS;
 }
 
+VkFormat graphic_pipeline_color_format_get(void)
+{
+    return pipeline_state.color_format;
+}
+
+VkFormat graphic_pipeline_depth_format_get(void)
+{
+    return pipeline_state.depth_format;
+}
+
 static void blend_attachment_fill(int                                  blend_mode,
                                   VkPipelineColorBlendAttachmentState *out)
 {

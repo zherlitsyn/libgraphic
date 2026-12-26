@@ -21,6 +21,10 @@ bool graphic_pipeline_init(VkDevice device,
 /* set 0, binding 0: the combined image sampler every texture fills in */
 VkDescriptorSetLayout graphic_pipeline_descriptor_layout_get (void);
 
+VkFormat              graphic_pipeline_color_format_get      (void);
+
+VkFormat              graphic_pipeline_depth_format_get      (void);
+
 void                  graphic_pipeline_shutdown              (void);
 
 /*

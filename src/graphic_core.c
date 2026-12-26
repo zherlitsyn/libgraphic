@@ -16,6 +16,10 @@ struct graphic_core_state {
     bool     initialised;
     bool     frame_valid;     /* false when the frame was skipped */
 
+    /* 0 means the window; otherwise the active render target */
+    int      target_width;
+    int      target_height;
+
     double   time_previous;
     double   frame_target;    /* seconds per frame, 0 disables */
     float    frame_time;
@@ -27,12 +31,20 @@ struct graphic_core_state {
 static struct graphic_core_state core;
 
 /*
- * The size everything projects against. A minimised window reports
- * zero, which would put a division by zero into the aspect ratio, so
- * it is clamped to one.
+ * The size everything projects against: the render target while one is
+ * active, the window otherwise. Without this the 3D aspect ratio would
+ * be taken from the window even when drawing into a target of a
+ * different shape. A minimised window reports zero, which would put a
+ * division by zero into the aspect ratio, so it is clamped to one.
  */
 static void draw_size_get(uint32_t *width, uint32_t *height)
 {
+    if (core.target_width > 0 && core.target_height > 0) {
+        *width  = (uint32_t)core.target_width;
+        *height = (uint32_t)core.target_height;
+        return;
+    }
+
     graphic_platform_framebuffer_size_get(width, height);
 
     if (*width == 0)
@@ -131,6 +143,9 @@ void graphic_drawing_begin(void)
         core.fps_frames = 0;
     }
 
+    core.target_width  = 0;
+    core.target_height = 0;
+
     struct graphic_vertex *vertices = NULL;
     uint32_t capacity = 0;
     core.frame_valid = graphic_backend_frame_begin(&vertices, &capacity);
@@ -146,12 +161,48 @@ void graphic_drawing_begin(void)
 }
 
 /*
- * Only remembered here: the clear happens when the frame is recorded,
- * as the first thing done to the window image.
+ * Recorded into the batch rather than applied now: the clear becomes
+ * the load op of the next rendering block, which is free on a tiled
+ * GPU. It therefore applies to whichever target is active.
  */
 void graphic_background_clear(graphic_color_t color)
 {
     graphic_backend_clear_color_set(color);
+    graphic_batch_clear_request(color);
+}
+
+/*
+ * Everything drawn until graphic_mode_texture_end() goes to the
+ * target. The 2D projection follows its size, so coordinates stay in
+ * pixels of the target rather than of the window.
+ */
+void graphic_mode_texture_begin(graphic_render_texture_t target)
+{
+    if (!graphic_render_texture_is_valid(target))
+        return;
+
+    graphic_batch_target_set(target.id);
+
+    core.target_width  = target.texture.width;
+    core.target_height = target.texture.height;
+
+    projection_2d_set();
+
+    graphic_matrix_mode(GRAPHIC_MATRIX_MODELVIEW);
+    graphic_matrix_identity();
+}
+
+void graphic_mode_texture_end(void)
+{
+    graphic_batch_target_set(0);
+
+    core.target_width  = 0;
+    core.target_height = 0;
+
+    projection_2d_set();
+
+    graphic_matrix_mode(GRAPHIC_MATRIX_MODELVIEW);
+    graphic_matrix_identity();
 }
 
 /*

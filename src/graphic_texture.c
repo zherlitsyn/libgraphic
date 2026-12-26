@@ -406,6 +406,24 @@ static bool pixels_upload(int         slot,
 
     memcpy(staging.mapped, pixels, (size_t)size);
 
+    /*
+     * A render target holds the swapchain's byte order, so pixels
+     * handed over as rgba have to be swapped on the way in, exactly
+     * as reading one back swaps them on the way out.
+     */
+    if (entry->bgr_order &&
+        entry->format == GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8) {
+        unsigned char *bytes = (unsigned char *)staging.mapped;
+        int            i;
+
+        for (i = 0; i + 3 < size; i += 4) {
+            unsigned char swap = bytes[i];
+
+            bytes[i]     = bytes[i + 2];
+            bytes[i + 2] = swap;
+        }
+    }
+
     VkCommandBuffer command_buffer = (VkCommandBuffer)graphic_backend_command_once_begin();
     if (command_buffer == VK_NULL_HANDLE) {
         graphic_buffer_destroy(&staging);
@@ -648,6 +666,8 @@ static graphic_texture_t texture_create(graphic_image_t image,
 /* lifetime of the module                                             */
 /* ------------------------------------------------------------------ */
 
+static void render_targets_release(void);
+
 bool graphic_texture_system_init(void)
 {
     memset(&textures, 0, sizeof(textures));
@@ -712,6 +732,7 @@ void graphic_texture_system_shutdown(void)
         return;
 
     vkDeviceWaitIdle(textures.device);
+    render_targets_release();
 
     for (int i = 0; i < MAX_TEXTURES; i++) {
         struct texture_slot *entry = &textures.slots[i];
@@ -951,6 +972,490 @@ void graphic_texture_wrap_set(graphic_texture_t texture, int wrap)
 }
 
 /* ------------------------------------------------------------------ */
+/* render targets                                                     */
+/* ------------------------------------------------------------------ */
+
+#define MAX_RENDER_TARGETS    16
+
+struct render_target_slot {
+    bool         used;
+    unsigned int color_texture; /* a normal slot, so it can be drawn */
+    VkImage      depth_image;
+    VkImageView  depth_view;
+    void        *depth_allocation;
+    VkFormat     depth_format;
+    uint32_t     width;
+    uint32_t     height;
+    bool         ever_rendered; /* a block has been recorded into it */
+};
+
+static struct render_target_slot targets[MAX_RENDER_TARGETS];
+
+static VkFormat depth_format_pick(void)
+{
+    static const VkFormat candidates[] = {
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_X8_D24_UNORM_PACK32,
+        VK_FORMAT_D16_UNORM,
+    };
+    const VkFormatFeatureFlags depth_feature =
+            VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    size_t i;
+
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (format_supported(candidates[i], depth_feature))
+            return candidates[i];
+    }
+
+    return VK_FORMAT_UNDEFINED;
+}
+
+/*
+ * A target can be drawn before anything has been rendered into it, and
+ * its descriptor promises SHADER_READ_ONLY from the start. So it starts
+ * out cleared to transparent black and in that layout, the way a fresh
+ * OpenGL framebuffer texture reads as zeros.
+ */
+static bool color_attachment_clear(VkImage image)
+{
+    VkClearColorValue       transparent = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+    VkImageSubresourceRange range       = { 0 };
+    VkCommandBuffer         command_buffer;
+
+    command_buffer = (VkCommandBuffer)graphic_backend_command_once_begin();
+    if (command_buffer == VK_NULL_HANDLE)
+        return false;
+
+    image_barrier(command_buffer,
+                  image,
+                  0,
+                  1,
+                  VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_NONE,
+                  VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    range.levelCount = 1;
+    range.layerCount = 1;
+
+    vkCmdClearColorImage(command_buffer,
+                         image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         &transparent,
+                         1,
+                         &range);
+
+    image_barrier(command_buffer,
+                  image,
+                  0,
+                  1,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                  VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    graphic_backend_command_once_end(command_buffer);
+
+    return true;
+}
+
+/*
+ * The colour attachment is created through the ordinary texture path
+ * so that it lands in the texture table with a descriptor set, which
+ * is what lets a finished target be drawn like any other texture. It
+ * only needs two extra usage bits, hence the flag.
+ */
+static int color_attachment_create(int width, int height)
+{
+    struct texture_slot        *entry;
+    VkImageCreateInfo           image_info = { 0 };
+    VkImageViewCreateInfo       view_info  = { 0 };
+    VkDescriptorSetAllocateInfo allocate   = { 0 };
+    VkDescriptorSetLayout       layout;
+    int                         slot       = slot_allocate();
+
+    if (slot < 0)
+        return -1;
+
+    entry = &textures.slots[slot];
+    memset(entry, 0, sizeof(*entry));
+
+    entry->width   = width;
+    entry->height  = height;
+    entry->mipmaps = 1;
+    entry->format  = GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8;
+
+    /*
+     * The format has to be the one the pipelines were built with.
+     * Dynamic rendering checks that the attachment matches
+     * VkPipelineRenderingCreateInfo exactly, and the swapchain is
+     * commonly BGRA while an image in memory here is RGBA. Taking
+     * it from the pipeline rather than naming a format makes the
+     * mismatch impossible rather than merely unlikely.
+     */
+    entry->vulkan_format = graphic_pipeline_color_format_get();
+    entry->bgr_order = entry->vulkan_format == VK_FORMAT_B8G8R8A8_UNORM ||
+                       entry->vulkan_format == VK_FORMAT_B8G8R8A8_SRGB;
+    entry->filter = GRAPHIC_TEXTURE_FILTER_BILINEAR;
+    entry->wrap   = GRAPHIC_TEXTURE_WRAP_CLAMP;
+
+    image_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType     = VK_IMAGE_TYPE_2D;
+    image_info.format        = entry->vulkan_format;
+    image_info.extent.width  = (uint32_t)width;
+    image_info.extent.height = (uint32_t)height;
+    image_info.extent.depth  = 1;
+    image_info.mipLevels     = 1;
+    image_info.arrayLayers   = 1;
+    image_info.samples       = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    image_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (!graphic_gpu_image_raw_create(&image_info,
+                                      &entry->image,
+                                      &entry->allocation))
+        return -1;
+
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image                       = entry->image;
+    view_info.viewType                    = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format                      = entry->vulkan_format;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.layerCount = 1;
+
+    if (vkCreateImageView(textures.device,
+                          &view_info,
+                          NULL,
+                          &entry->view) != VK_SUCCESS) {
+        graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+        return -1;
+    }
+
+    layout                      = graphic_pipeline_descriptor_layout_get();
+    allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocate.descriptorPool     = textures.descriptor_pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts        = &layout;
+
+    if (vkAllocateDescriptorSets(textures.device,
+                                 &allocate,
+                                 &entry->descriptor) != VK_SUCCESS) {
+        vkDestroyImageView(textures.device, entry->view, NULL);
+        graphic_gpu_image_raw_destroy(entry->image, entry->allocation);
+        return -1;
+    }
+
+    entry->used = true;
+    descriptor_write(slot);
+
+    if (!color_attachment_clear(entry->image)) {
+        graphic_texture_free((graphic_texture_t){
+                (unsigned int)slot, width, height, 1,
+                GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8 });
+        return -1;
+    }
+
+    return slot;
+}
+
+graphic_render_texture_t graphic_render_texture_load(int width, int height)
+{
+    graphic_render_texture_t target = { 0,
+                                        { 0, 0, 0, 0, 0 },
+                                        { 0, 0, 0, 0, 0 } };
+    struct render_target_slot *slot       = NULL;
+    VkImageCreateInfo          depth_info = { 0 };
+    VkImageViewCreateInfo      view_info  = { 0 };
+    int                        color;
+    int                        i;
+
+    if (!textures.ready || width <= 0 || height <= 0)
+        return target;
+
+    for (i = 1; i < MAX_RENDER_TARGETS; i++) {
+        if (!targets[i].used) {
+            slot = &targets[i];
+            break;
+        }
+    }
+
+    if (slot == NULL) {
+        fprintf(stderr, "[graphic] render target table is full\n");
+        return target;
+    }
+
+    color = color_attachment_create(width, height);
+    if (color < 0)
+        return target;
+
+    memset(slot, 0, sizeof(*slot));
+    slot->color_texture = (unsigned int)color;
+    slot->width         = (uint32_t)width;
+    slot->height        = (uint32_t)height;
+
+    /* same rule for depth: the pipeline named one format only */
+    slot->depth_format = graphic_pipeline_depth_format_get();
+
+    if (slot->depth_format == VK_FORMAT_UNDEFINED)
+        slot->depth_format = depth_format_pick();
+
+    if (slot->depth_format != VK_FORMAT_UNDEFINED) {
+        depth_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        depth_info.imageType     = VK_IMAGE_TYPE_2D;
+        depth_info.format        = slot->depth_format;
+        depth_info.extent.width  = (uint32_t)width;
+        depth_info.extent.height = (uint32_t)height;
+        depth_info.extent.depth  = 1;
+        depth_info.mipLevels     = 1;
+        depth_info.arrayLayers   = 1;
+        depth_info.samples       = VK_SAMPLE_COUNT_1_BIT;
+        depth_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        depth_info.usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        depth_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        depth_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        if (graphic_gpu_image_raw_create(&depth_info,
+                                         &slot->depth_image,
+                                         &slot->depth_allocation)) {
+            view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            view_info.image                       = slot->depth_image;
+            view_info.viewType                    = VK_IMAGE_VIEW_TYPE_2D;
+            view_info.format                      = slot->depth_format;
+            view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            view_info.subresourceRange.levelCount = 1;
+            view_info.subresourceRange.layerCount = 1;
+
+            vkCreateImageView(textures.device,
+                              &view_info,
+                              NULL,
+                              &slot->depth_view);
+        }
+    }
+
+    slot->used = true;
+
+    target.id              = (unsigned int)(slot - targets);
+    target.texture.id      = slot->color_texture;
+    target.texture.width   = width;
+    target.texture.height  = height;
+    target.texture.mipmaps = 1;
+    target.texture.format  = GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8;
+    target.depth.width     = width;
+    target.depth.height    = height;
+
+    return target;
+}
+
+bool graphic_render_texture_is_valid(graphic_render_texture_t target)
+{
+    if (target.id == 0 || target.id >= MAX_RENDER_TARGETS)
+        return false;
+
+    return targets[target.id].used;
+}
+
+void graphic_render_texture_free(graphic_render_texture_t target)
+{
+    struct render_target_slot *slot;
+
+    if (!graphic_render_texture_is_valid(target))
+        return;
+
+    slot = &targets[target.id];
+
+    vkDeviceWaitIdle(textures.device);
+
+    if (slot->depth_view != VK_NULL_HANDLE)
+        vkDestroyImageView(textures.device, slot->depth_view, NULL);
+    if (slot->depth_image != VK_NULL_HANDLE)
+        graphic_gpu_image_raw_destroy(slot->depth_image,
+                                      slot->depth_allocation);
+
+    graphic_texture_free(target.texture);
+
+    memset(slot, 0, sizeof(*slot));
+}
+
+/*
+ * Targets the program did not free, at shutdown. Without this their
+ * own images would outlive the device, and the table would hand a
+ * window opened later slots that point into the one that is gone.
+ */
+static void render_targets_release(void)
+{
+    unsigned int i;
+
+    for (i = 1; i < MAX_RENDER_TARGETS; i++) {
+        graphic_render_texture_t target = { 0 };
+
+        if (!targets[i].used)
+            continue;
+
+        target.id         = i;
+        target.texture.id = targets[i].color_texture;
+        graphic_render_texture_free(target);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* what the backend asks of a target                                  */
+/* ------------------------------------------------------------------ */
+
+/* the view drawing goes into */
+void *graphic_texture_target_color_view_get(unsigned int target_id)
+{
+    if (target_id == 0 ||
+        target_id >= MAX_RENDER_TARGETS ||
+        !targets[target_id].used)
+        return NULL;
+
+    return (void *)textures.slots[targets[target_id].color_texture].view;
+}
+
+void *graphic_texture_target_depth_view_get(unsigned int target_id)
+{
+    if (target_id == 0 ||
+        target_id >= MAX_RENDER_TARGETS ||
+        !targets[target_id].used)
+        return NULL;
+
+    return (void *)targets[target_id].depth_view;
+}
+
+bool graphic_texture_target_size_get(unsigned int target_id,
+                                     uint32_t    *width,
+                                     uint32_t    *height)
+{
+    if (target_id == 0 ||
+        target_id >= MAX_RENDER_TARGETS ||
+        !targets[target_id].used)
+        return false;
+
+    *width  = targets[target_id].width;
+    *height = targets[target_id].height;
+
+    return true;
+}
+
+/*
+ * Moves the colour attachment between the layout the shader samples in
+ * and the one rendering writes in. preserve says the block loads what
+ * the target already holds rather than clearing it, so its previous
+ * contents must survive the transition.
+ */
+void graphic_texture_target_layout_prepare(void        *command_buffer_handle,
+                                           unsigned int target_id,
+                                           bool         for_rendering,
+                                           bool         preserve)
+{
+    VkCommandBuffer command_buffer = (VkCommandBuffer)
+        command_buffer_handle;
+    const VkPipelineStageFlags2 output =
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    struct render_target_slot *slot;
+    struct texture_slot       *color;
+    VkAccessFlags2             color_access;
+    VkAccessFlags2             depth_access;
+    bool                       keep;
+
+    if (target_id == 0 ||
+        target_id >= MAX_RENDER_TARGETS ||
+        !targets[target_id].used)
+        return;
+
+    slot  = &targets[target_id];
+    color = &textures.slots[slot->color_texture];
+
+    /*
+     * Loading what the target holds reads the attachments as well as
+     * writing them, and needs the layout they were left in. The
+     * colour texture always has contents, cleared at creation; the
+     * samples and depth only once a block has been rendered.
+     */
+    keep         = preserve && slot->ever_rendered;
+    color_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    depth_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    if (preserve)
+        color_access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+    if (keep)
+        depth_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+
+    if (for_rendering) {
+        image_barrier(command_buffer,
+                      color->image,
+                      0,
+                      1,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                      output,
+                      color_access);
+
+        if (slot->depth_image != VK_NULL_HANDLE) {
+            VkImageMemoryBarrier2 barrier    = { 0 };
+            VkDependencyInfo      dependency = { 0 };
+
+            /*
+             * A target keeps one depth image whatever the
+             * frame, unlike the window, so this block does
+             * have to wait for the previous frame's depth
+             * testing. Giving every target a depth image per
+             * frame in flight would cost more memory than
+             * the wait costs time.
+             */
+            barrier.sType        = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            barrier.srcAccessMask =
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+            barrier.dstAccessMask = depth_access;
+            barrier.oldLayout = keep ?
+                                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL :
+
+                VK_IMAGE_LAYOUT_UNDEFINED;
+            barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            barrier.srcQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex         = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image                       = slot->depth_image;
+            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.layerCount = 1;
+
+            dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dependency.imageMemoryBarrierCount = 1;
+            dependency.pImageMemoryBarriers    = &barrier;
+
+            vkCmdPipelineBarrier2(command_buffer, &dependency);
+        }
+
+        slot->ever_rendered = true;
+    } else {
+        image_barrier(command_buffer,
+                      color->image,
+                      0,
+                      1,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* reading back from the GPU                                          */
 /* ------------------------------------------------------------------ */
 
@@ -1125,4 +1630,56 @@ graphic_image_t graphic_image_load_from_texture(graphic_texture_t texture)
                            (uint32_t)entry->height,
                            entry->format,
                            entry->bgr_order);
+}
+
+/*
+ * The frame is ended here rather than in graphic_drawing_end(): a
+ * swapchain image cannot be read once it is presented, so the copy is
+ * recorded into the frame itself, after its last draw and before its
+ * present. graphic_drawing_end() then finds nothing left to submit,
+ * and anything drawn in between is dropped.
+ */
+graphic_image_t graphic_image_load_from_screen(void)
+{
+    graphic_image_t       result = { NULL, 0, 0, 0, 0 };
+    struct graphic_buffer staging;
+    uint32_t              width  = 0;
+    uint32_t              height = 0;
+    bool                  bgr    = false;
+    int                   size;
+
+    if (!textures.ready)
+        return result;
+
+    if (!graphic_backend_screen_get(&width, &height, &bgr)) {
+        fprintf(stderr,
+                "[graphic] the screen can only be read inside a frame\n");
+        return result;
+    }
+
+    size = graphic_pixel_data_size_get((int)width,
+                                       (int)height,
+                                       GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8);
+
+    if (!graphic_buffer_create(&staging,
+                               (VkDeviceSize)size,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               true))
+        return result;
+
+    graphic_backend_screen_copy_request(&staging);
+    graphic_batch_frame_end();
+    graphic_backend_frame_end();
+
+    vkDeviceWaitIdle(textures.device);
+
+    result = image_from_pixels(staging.mapped,
+                               width,
+                               height,
+                               GRAPHIC_PIXEL_UNCOMPRESSED_R8G8B8A8,
+                               bgr);
+
+    graphic_buffer_destroy(&staging);
+
+    return result;
 }

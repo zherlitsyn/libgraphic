@@ -33,6 +33,9 @@ struct graphic_draw_call {
     uint32_t vertex_count;
     uint32_t index_count;    /* non zero only for GRAPHIC_DRAW_QUADS */
     uint32_t texture_id;
+    uint32_t        target_id;   /* 0 is the window */
+    bool            clear;       /* start the segment by clearing */
+    graphic_color_t clear_color;
     bool     depth_test;
     int      blend_mode;     /* enum graphic_blend_mode */
     bool     scissor;
@@ -57,7 +60,11 @@ void graphic_batch_depth_test_set(bool enabled);
 
 void graphic_batch_texture_set(unsigned int texture_id);
 
-mat4_t graphic_batch_view_projection_get(void);
+void     graphic_batch_target_set            (unsigned int target_id);
+
+void     graphic_batch_clear_request         (graphic_color_t color);
+
+mat4_t    graphic_batch_view_projection_get   (void);
 
 bool graphic_batch_depth_test_get(void);
 
@@ -96,5 +103,22 @@ void graphic_texture_system_shutdown (void);
 
 /* the VkDescriptorSet for a texture handle, as an opaque pointer */
 void *graphic_texture_descriptor_get(unsigned int texture_id);
+
+/*
+ * Render target plumbing for the backend. Handles are void * so this
+ * header stays free of vulkan.h for the files that never need it.
+ */
+void *graphic_texture_target_color_view_get (unsigned int target_id);
+
+void *graphic_texture_target_depth_view_get (unsigned int target_id);
+
+bool  graphic_texture_target_size_get       (unsigned int target_id,
+                                             uint32_t    *width,
+                                             uint32_t    *height);
+
+void  graphic_texture_target_layout_prepare (void        *command_buffer,
+                                             unsigned int target_id,
+                                             bool         for_rendering,
+                                             bool         preserve);
 
 #endif /* GRAPHIC_INTERNAL_H */

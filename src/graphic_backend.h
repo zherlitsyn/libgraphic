@@ -47,4 +47,17 @@ void *graphic_backend_command_once_begin (void);
 
 void  graphic_backend_command_once_end   (void *command_buffer);
 
+struct graphic_buffer;
+
+/*
+ * Reading the window back. Both work only inside a frame: _get
+ * describes the window, and _request makes graphic_backend_frame_end()
+ * copy it into the buffer before presenting it.
+ */
+bool graphic_backend_screen_get          (uint32_t *width,
+                                          uint32_t *height,
+                                          bool     *bgr_order);
+
+void graphic_backend_screen_copy_request (const struct graphic_buffer *buffer);
+
 #endif /* GRAPHIC_BACKEND_H */
