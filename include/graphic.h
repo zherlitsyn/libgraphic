@@ -9,6 +9,7 @@
 #include "graphic_color.h"
 #include "graphic_image.h"
 #include "graphic_texture.h"
+#include "graphic_font.h"
 #include "graphic_input.h"
 #include "graphic_geometry.h"
 #include "graphic_draw.h"

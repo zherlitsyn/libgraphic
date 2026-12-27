@@ -9,6 +9,7 @@
 #include "graphic_geometry.h"
 #include "graphic_camera.h"
 #include "graphic_texture.h"
+#include "graphic_font.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -304,6 +305,48 @@ void graphic_draw_poly_lines_ex(vec2_t          center,
                                 float           rotation,
                                 float           line_thick,
                                 graphic_color_t color);
+
+/* ------------------------------------------------------------------ */
+/* text                                                               */
+/* ------------------------------------------------------------------ */
+
+void graphic_draw_fps             (int x, int y);
+
+void graphic_draw_text            (const char     *text,
+                                   int             x,
+                                   int             y,
+                                   int             font_size,
+                                   graphic_color_t color);
+
+void graphic_draw_text_ex         (graphic_font_t  font,
+                                   const char     *text,
+                                   vec2_t          position,
+                                   float           font_size,
+                                   float           spacing,
+                                   graphic_color_t tint);
+
+void graphic_draw_text_pro        (graphic_font_t  font,
+                                   const char     *text,
+                                   vec2_t          position,
+                                   vec2_t          origin,
+                                   float           rotation,
+                                   float           font_size,
+                                   float           spacing,
+                                   graphic_color_t tint);
+
+void graphic_draw_text_codepoint  (graphic_font_t  font,
+                                   int             codepoint,
+                                   vec2_t          position,
+                                   float           font_size,
+                                   graphic_color_t tint);
+
+void graphic_draw_text_codepoints (graphic_font_t  font,
+                                   const int      *codepoints,
+                                   int             codepoint_count,
+                                   vec2_t          position,
+                                   float           font_size,
+                                   float           spacing,
+                                   graphic_color_t tint);
 
 /* ------------------------------------------------------------------ */
 /* splines                                                             */

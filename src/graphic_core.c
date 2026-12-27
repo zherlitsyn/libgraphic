@@ -98,6 +98,7 @@ void graphic_window_close(void)
     if (!core.initialised)
         return;
 
+    graphic_font_system_shutdown();
     graphic_backend_shutdown();
     core.initialised = false;
 }

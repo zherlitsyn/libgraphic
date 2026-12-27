@@ -101,6 +101,11 @@ bool graphic_texture_system_init     (void);
 
 void graphic_texture_system_shutdown (void);
 
+/* implemented in graphic_font.c */
+void graphic_font_system_shutdown       (void);
+
+int  graphic_font_text_line_spacing_get (void);
+
 /* the VkDescriptorSet for a texture handle, as an opaque pointer */
 void *graphic_texture_descriptor_get(unsigned int texture_id);
 
