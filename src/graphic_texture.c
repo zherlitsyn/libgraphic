@@ -980,6 +980,16 @@ void graphic_texture_wrap_set(graphic_texture_t texture, int wrap)
 struct render_target_slot {
     bool         used;
     unsigned int color_texture; /* a normal slot, so it can be drawn */
+
+    /*
+     * When the window is multisampled these pipelines are too, and
+     * a pipeline's sample count is fixed, so a target has to match.
+     * Drawing goes into this image and the pass resolves it into
+     * the sampled texture above.
+     */
+    VkImage     multisampled_image;
+    VkImageView multisampled_view;
+    void       *multisampled_allocation;
     VkImage      depth_image;
     VkImageView  depth_view;
     void        *depth_allocation;
@@ -1203,6 +1213,42 @@ graphic_render_texture_t graphic_render_texture_load(int width, int height)
     slot->color_texture = (unsigned int)color;
     slot->width         = (uint32_t)width;
     slot->height        = (uint32_t)height;
+    if (graphic_pipeline_samples_get() != VK_SAMPLE_COUNT_1_BIT) {
+        VkImageCreateInfo     color_info = { 0 };
+        VkImageViewCreateInfo color_view = { 0 };
+
+        color_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        color_info.imageType     = VK_IMAGE_TYPE_2D;
+        color_info.format        = graphic_pipeline_color_format_get();
+        color_info.extent.width  = (uint32_t)width;
+        color_info.extent.height = (uint32_t)height;
+        color_info.extent.depth  = 1;
+        color_info.mipLevels     = 1;
+        color_info.arrayLayers   = 1;
+        color_info.samples       = graphic_pipeline_samples_get();
+        color_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        color_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        color_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        color_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        if (graphic_gpu_image_raw_create(&color_info,
+                                         &slot->multisampled_image,
+                                         &slot->multisampled_allocation)) {
+            color_view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            color_view.image                       = slot->multisampled_image;
+            color_view.viewType                    = VK_IMAGE_VIEW_TYPE_2D;
+            color_view.format = graphic_pipeline_color_format_get();
+            color_view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            color_view.subresourceRange.levelCount = 1;
+            color_view.subresourceRange.layerCount = 1;
+
+            vkCreateImageView(textures.device,
+                              &color_view,
+                              NULL,
+                              &slot->multisampled_view);
+        }
+    }
 
     /* same rule for depth: the pipeline named one format only */
     slot->depth_format = graphic_pipeline_depth_format_get();
@@ -1219,7 +1265,7 @@ graphic_render_texture_t graphic_render_texture_load(int width, int height)
         depth_info.extent.depth  = 1;
         depth_info.mipLevels     = 1;
         depth_info.arrayLayers   = 1;
-        depth_info.samples       = VK_SAMPLE_COUNT_1_BIT;
+        depth_info.samples       = graphic_pipeline_samples_get();
         depth_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
         depth_info.usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         depth_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
@@ -1276,6 +1322,12 @@ void graphic_render_texture_free(graphic_render_texture_t target)
 
     vkDeviceWaitIdle(textures.device);
 
+    if (slot->multisampled_view != VK_NULL_HANDLE)
+        vkDestroyImageView(textures.device, slot->multisampled_view, NULL);
+    if (slot->multisampled_image != VK_NULL_HANDLE)
+        graphic_gpu_image_raw_destroy(slot->multisampled_image,
+                                      slot->multisampled_allocation);
+
     if (slot->depth_view != VK_NULL_HANDLE)
         vkDestroyImageView(textures.device, slot->depth_view, NULL);
     if (slot->depth_image != VK_NULL_HANDLE)
@@ -1312,12 +1364,30 @@ static void render_targets_release(void)
 /* what the backend asks of a target                                  */
 /* ------------------------------------------------------------------ */
 
-/* the view drawing goes into */
+/*
+ * The view drawing goes into. Multisampled when the pipelines are, in
+ * which case the sampled texture is the resolve target instead.
+ */
 void *graphic_texture_target_color_view_get(unsigned int target_id)
 {
     if (target_id == 0 ||
         target_id >= MAX_RENDER_TARGETS ||
         !targets[target_id].used)
+        return NULL;
+
+    if (targets[target_id].multisampled_view != VK_NULL_HANDLE)
+        return (void *)targets[target_id].multisampled_view;
+
+    return (void *)textures.slots[targets[target_id].color_texture].view;
+}
+
+/* NULL when there is nothing to resolve into */
+void *graphic_texture_target_resolve_view_get(unsigned int target_id)
+{
+    if (target_id == 0 ||
+        target_id >= MAX_RENDER_TARGETS ||
+        !targets[target_id].used ||
+        targets[target_id].multisampled_view == VK_NULL_HANDLE)
         return NULL;
 
     return (void *)textures.slots[targets[target_id].color_texture].view;
@@ -1402,6 +1472,30 @@ void graphic_texture_target_layout_prepare(void        *command_buffer_handle,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                       output,
                       color_access);
+
+        /*
+         * A target's multisampled image is one image for all
+         * frames, unlike the window's, so the previous frame may
+         * still be writing it: the barrier waits for that. It
+         * stays in COLOR_ATTACHMENT_OPTIMAL between blocks, and
+         * UNDEFINED is used only when the block clears anyway.
+         */
+        if (slot->multisampled_image != VK_NULL_HANDLE)
+            image_barrier(command_buffer,
+                          slot->multisampled_image,
+                          0,
+                          1,
+                          keep ?
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
+                          VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          output,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          output,
+                          keep ?
+                          (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) :
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
         if (slot->depth_image != VK_NULL_HANDLE) {
             VkImageMemoryBarrier2 barrier    = { 0 };

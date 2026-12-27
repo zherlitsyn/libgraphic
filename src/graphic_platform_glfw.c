@@ -465,6 +465,11 @@ bool graphic_cursor_is_on_screen(void)
     return glfwGetWindowAttrib(window.handle, GLFW_HOVERED) != 0;
 }
 
+uint32_t graphic_platform_window_flags_get(void)
+{
+    return window.flags;
+}
+
 double graphic_time_get(void)
 {
     return glfwGetTime() - window.time_start;

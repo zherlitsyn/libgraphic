@@ -41,6 +41,7 @@ struct graphic_pipeline_state {
     VkShaderModule   vertex_module;
     VkShaderModule   fragment_module;
     VkFormat         color_format;
+    VkSampleCountFlagBits samples;
     VkFormat         depth_format;
 };
 
@@ -107,6 +108,11 @@ VkFormat graphic_pipeline_color_format_get(void)
 VkFormat graphic_pipeline_depth_format_get(void)
 {
     return pipeline_state.depth_format;
+}
+
+VkSampleCountFlagBits graphic_pipeline_samples_get(void)
+{
+    return pipeline_state.samples;
 }
 
 static void blend_attachment_fill(int                                  blend_mode,
@@ -224,8 +230,15 @@ static bool pipeline_create_full(VkPrimitiveTopology topology,
     /* cullMode and frontFace are dynamic, set per frame */
 
     VkPipelineMultisampleStateCreateInfo multisample = { 0 };
-    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    /*
+     * Baked into the pipeline, not dynamic, so every attachment
+     * these pipelines render into must carry the same count. That
+     * is why a render target is multisampled too when the window
+     * is: one pipeline family cannot serve both.
+     */
+    multisample.rasterizationSamples = pipeline_state.samples;
 
     VkPipelineDepthStencilStateCreateInfo depth_stencil = { 0 };
     depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -348,11 +361,13 @@ bool graphic_pipeline_blend_mode_prepare(int blend_mode)
 
 bool graphic_pipeline_init(VkDevice device,
                            VkFormat color_format,
-                           VkFormat depth_format)
+                           VkFormat              depth_format,
+                           VkSampleCountFlagBits samples)
 {
     pipeline_state.device       = device;
     pipeline_state.color_format = color_format;
     pipeline_state.depth_format = depth_format;
+    pipeline_state.samples      = samples;
 
     if (!layout_create()) {
         fprintf(stderr, "[graphic] pipeline layout creation failed\n");

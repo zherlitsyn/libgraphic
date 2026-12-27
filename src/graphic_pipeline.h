@@ -16,7 +16,8 @@ struct graphic_push_constants {
 
 bool graphic_pipeline_init(VkDevice device,
                            VkFormat color_format,
-                           VkFormat depth_format);
+                           VkFormat              depth_format,
+                           VkSampleCountFlagBits samples);
 
 /* set 0, binding 0: the combined image sampler every texture fills in */
 VkDescriptorSetLayout graphic_pipeline_descriptor_layout_get (void);
@@ -24,6 +25,8 @@ VkDescriptorSetLayout graphic_pipeline_descriptor_layout_get (void);
 VkFormat              graphic_pipeline_color_format_get      (void);
 
 VkFormat              graphic_pipeline_depth_format_get      (void);
+
+VkSampleCountFlagBits graphic_pipeline_samples_get           (void);
 
 void                  graphic_pipeline_shutdown              (void);
 

@@ -110,6 +110,8 @@ void *graphic_texture_descriptor_get(unsigned int texture_id);
  */
 void *graphic_texture_target_color_view_get (unsigned int target_id);
 
+void *graphic_texture_target_resolve_view_get (unsigned int target_id);
+
 void *graphic_texture_target_depth_view_get (unsigned int target_id);
 
 bool  graphic_texture_target_size_get       (unsigned int target_id,

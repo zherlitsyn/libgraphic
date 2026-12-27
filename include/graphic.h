@@ -99,6 +99,13 @@ void graphic_window_title_set(const char *title);
 
 void *graphic_window_handle_get(void);
 
+/*
+ * How many samples the window is actually using. One means no
+ * antialiasing, whether none was asked for or the device could not
+ * give it.
+ */
+int graphic_window_msaa_samples_get(void);
+
 /* ------------------------------------------------------------------ */
 /* screen and monitors               (src/graphic_platform_glfw.c)    */
 /* ------------------------------------------------------------------ */

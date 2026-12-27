@@ -37,6 +37,9 @@ void graphic_platform_framebuffer_size_get(uint32_t *width,
 /* cleared once per frame, drives graphic_window_is_resized() */
 void graphic_platform_resized_flag_clear(void);
 
+/* the flags the window was created with, for the backend to read */
+uint32_t graphic_platform_window_flags_get(void);
+
 /* implemented in graphic_input_glfw.c, driven by graphic_events_poll() */
 void graphic_platform_input_init(void);
 

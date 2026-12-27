@@ -67,6 +67,16 @@ struct graphic_backend {
      */
     struct graphic_gpu_image depth_images[GRAPHIC_FRAMES_IN_FLIGHT];
 
+    /*
+     * When multisampling, drawing goes into these and dynamic
+     * rendering resolves them into the swapchain image for free at
+     * the end of the pass. Transient, because the samples are only
+     * ever read again when a frame returns to the window after
+     * drawing into a render target.
+     */
+    VkSampleCountFlagBits    samples;
+    struct graphic_gpu_image color_images     [GRAPHIC_FRAMES_IN_FLIGHT];
+
     VkCommandPool command_pool;
     struct graphic_frame frames[GRAPHIC_FRAMES_IN_FLIGHT];
 
@@ -440,6 +450,43 @@ static VkPresentModeKHR present_mode_pick(void)
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+/*
+ * What the caller asked for, reduced to what the device can actually
+ * do for both colour and depth. Asking for four and getting two is
+ * better than refusing to start, and asking for four on a device that
+ * offers none quietly means none.
+ */
+static VkSampleCountFlagBits sample_count_pick(void)
+{
+    VkPhysicalDeviceProperties properties;
+    VkSampleCountFlags         supported;
+    VkSampleCountFlagBits      wanted;
+
+    if ((graphic_platform_window_flags_get() & GRAPHIC_WINDOW_MSAA_4X) == 0)
+        return VK_SAMPLE_COUNT_1_BIT;
+
+    vkGetPhysicalDeviceProperties(backend.physical_device, &properties);
+
+    supported = properties.limits.framebufferColorSampleCounts &
+                properties.limits.framebufferDepthSampleCounts;
+
+    for (wanted = VK_SAMPLE_COUNT_4_BIT;
+         wanted > VK_SAMPLE_COUNT_1_BIT;
+         wanted = (VkSampleCountFlagBits)(wanted >> 1)) {
+        if (supported & wanted)
+            return wanted;
+    }
+
+    fprintf(stderr, "[graphic] multisampling asked for but not available\n");
+
+    return VK_SAMPLE_COUNT_1_BIT;
+}
+
+int graphic_window_msaa_samples_get(void)
+{
+    return (int)backend.samples;
+}
+
 static VkFormat depth_format_pick(void)
 {
     const VkFormat candidates[] = {
@@ -580,7 +627,20 @@ static bool swapchain_create(void)
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                                 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
                                 VK_IMAGE_ASPECT_DEPTH_BIT,
-                                VK_SAMPLE_COUNT_1_BIT))
+                        backend.samples))
+            return false;
+
+        if (backend.samples == VK_SAMPLE_COUNT_1_BIT)
+            continue;
+
+        if (!graphic_gpu_image_create(&backend.color_images[i],
+                                      backend.swapchain_extent.width,
+                                      backend.swapchain_extent.height,
+                                      backend.swapchain_format,
+                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+                                      VK_IMAGE_ASPECT_COLOR_BIT,
+                                      backend.samples))
             return false;
     }
 
@@ -599,6 +659,7 @@ static void swapchain_destroy(void)
 {
     for (uint32_t i = 0; i < GRAPHIC_FRAMES_IN_FLIGHT; i++) {
         graphic_gpu_image_destroy(&backend.depth_images[i]);
+        graphic_gpu_image_destroy(&backend.color_images[i]);
     }
 
     for (uint32_t i = 0; i < backend.swapchain_image_count; i++) {
@@ -765,6 +826,7 @@ static bool frames_create(void)
                             VK_API_VERSION_1_3))
         return false;
 
+    backend.samples      = sample_count_pick();
     backend.depth_format = depth_format_pick();
     if (backend.depth_format == VK_FORMAT_UNDEFINED)
         return false;
@@ -774,7 +836,8 @@ static bool frames_create(void)
 
     if (!graphic_pipeline_init(backend.device,
                                backend.swapchain_format,
-                               backend.depth_format))
+                               backend.depth_format,
+                               backend.samples))
         return false;
 
     if (!frames_create())
@@ -1059,6 +1122,28 @@ bool graphic_backend_frame_begin(struct graphic_vertex **vertices,
 /* ------------------------------------------------------------------ */
 
 /*
+ * At the start of a frame the window's multisampled image holds
+ * nothing worth keeping, and the fence at the top of the frame has
+ * already waited for the last frame that used it: nothing to
+ * preserve and nothing to wait for.
+ */
+static void samples_prepare(VkCommandBuffer command_buffer)
+{
+    if (backend.samples == VK_SAMPLE_COUNT_1_BIT)
+        return;
+
+    image_barrier(command_buffer,
+                  backend.color_images[backend.frame_index].handle,
+                  VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_NONE,
+                  VK_ACCESS_2_NONE,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+/*
  * One rendering block per contiguous run of draw calls sharing a
  * target. The window is target 0; anything else is a render texture,
  * whose colour attachment has to be moved out of the layout the
@@ -1073,11 +1158,24 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
     VkExtent2D  extent;
     VkImageView color_view;
     VkImageView depth_view;
+    VkImageView               resolve_view = VK_NULL_HANDLE;
 
     if (target_id == 0) {
         extent     = backend.swapchain_extent;
         color_view = backend.swapchain_image_views[backend.image_index];
         depth_view = backend.depth_images[backend.frame_index].view;
+
+        if (backend.samples != VK_SAMPLE_COUNT_1_BIT) {
+            /*
+             * Draw into the multisampled image and let the
+             * pass resolve it into the swapchain image on
+             * the way out. Doing it as part of the pass is
+             * what makes this nearly free on a tiler: the
+             * samples never leave on chip memory.
+             */
+            resolve_view = color_view;
+            color_view   = backend.color_images[backend.frame_index].view;
+        }
 
         /*
          * UNDEFINED as the old layout says the previous contents
@@ -1119,6 +1217,8 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
+            samples_prepare(command_buffer);
+
             backend.swapchain_ready = true;
         }
     } else {
@@ -1132,6 +1232,8 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
         extent.height = height;
         color_view = (VkImageView)
             graphic_texture_target_color_view_get(target_id);
+        resolve_view = (VkImageView)
+            graphic_texture_target_resolve_view_get(target_id);
         depth_view = (VkImageView)
             graphic_texture_target_depth_view_get(target_id);
 
@@ -1151,7 +1253,27 @@ static void rendering_begin(VkCommandBuffer   command_buffer,
     color.loadOp           = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR :
                                      VK_ATTACHMENT_LOAD_OP_LOAD;
     color.clearValue.color = clear_color;
+
+    if (resolve_view != VK_NULL_HANDLE) {
+        color.resolveMode        = VK_RESOLVE_MODE_AVERAGE_BIT;
+        color.resolveImageView   = resolve_view;
+        color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        /*
+         * Usually only the average is read again, and then the
+         * samples need not be stored. A later block that loads
+         * them is the exception: a window the frame returns to
+         * (keep), or any render target, which one image serves
+         * across frames and which carries on from its previous
+         * contents when it is not cleared.
+         */
+        color.storeOp = (keep || target_id != 0) ?
+                        VK_ATTACHMENT_STORE_OP_STORE :
+
+                VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    } else {
     color.storeOp          = VK_ATTACHMENT_STORE_OP_STORE;
+    }
 
     VkRenderingAttachmentInfo depth = { 0 };
     depth.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
