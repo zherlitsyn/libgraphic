@@ -285,6 +285,39 @@ void graphic_screen_buffer_swap(void)
     }
 }
 
+/*
+ * Reads the window back and writes it out. The extension decides the
+ * format, so a .png needs stb_image_write and a .bmp always works.
+ * Reading the window ends the frame, so this is the frame's last call
+ * before graphic_drawing_end().
+ */
+void graphic_screenshot(const char *file_name)
+{
+    graphic_image_t screen;
+
+    if (file_name == NULL)
+        return;
+
+    screen = graphic_image_load_from_screen();
+
+    if (!graphic_image_is_valid(screen)) {
+        fprintf(stderr, "[graphic] screenshot: nothing to read\n");
+        return;
+    }
+
+    if (!graphic_image_export(screen, file_name))
+        fprintf(stderr,
+                "[graphic] screenshot: could not write %s\n",
+                file_name);
+
+    graphic_image_free(screen);
+}
+
+/*
+ * Convenience: present, pump input, then hold the frame back to the
+ * target rate. Anyone who wants a different order calls the three
+ * pieces directly and never calls this.
+ */
 void graphic_drawing_end(void)
 {
     graphic_screen_buffer_swap();

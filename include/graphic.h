@@ -37,6 +37,11 @@ enum graphic_matrix_mode {
     GRAPHIC_MATRIX_PROJECTION,
 };
 
+/*
+ * Passed to graphic_window_flags_set() before creating the window, or
+ * to graphic_window_state_set() afterwards. Flags marked "creation
+ * only" are read once by graphic_window() and ignored later.
+ */
 enum graphic_window_flag {
     GRAPHIC_WINDOW_RESIZABLE         = 1 << 0,
     GRAPHIC_WINDOW_VSYNC             = 1 << 1,
@@ -90,15 +95,62 @@ void graphic_window_close(void);
 
 bool graphic_window_should_close(void);
 
-bool graphic_window_is_fullscreen(void);
-bool graphic_window_is_minimized(void);
-bool graphic_window_is_resized(void);
+bool   graphic_window_is_ready          (void);
 
-void graphic_window_fullscreen_toggle(void);
+bool   graphic_window_is_fullscreen     (void);
 
-void graphic_window_title_set(const char *title);
+bool   graphic_window_is_hidden         (void);
 
-void *graphic_window_handle_get(void);
+bool   graphic_window_is_minimized      (void);
+
+bool   graphic_window_is_maximized      (void);
+
+bool   graphic_window_is_focused        (void);
+
+bool   graphic_window_is_resized        (void);
+
+bool   graphic_window_is_state          (uint32_t flag);
+
+void   graphic_window_state_set         (uint32_t flags);
+
+void   graphic_window_state_clear       (uint32_t flags);
+
+void   graphic_window_fullscreen_toggle (void);
+
+void   graphic_window_borderless_toggle (void);
+
+void   graphic_window_maximize          (void);
+
+void   graphic_window_minimize          (void);
+
+void   graphic_window_restore           (void);
+
+void   graphic_window_title_set         (const char *title);
+
+void   graphic_window_icon_set          (graphic_image_t image);
+
+void   graphic_window_icons_set         (const graphic_image_t *images,
+                                         int                    count);
+
+void   graphic_window_position_set      (int x, int y);
+
+vec2_t graphic_window_position_get      (void);
+
+void   graphic_window_monitor_set       (int monitor);
+
+void   graphic_window_size_set          (int width, int height);
+
+void   graphic_window_size_min_set      (int width, int height);
+
+void   graphic_window_size_max_set      (int width, int height);
+
+void   graphic_window_opacity_set       (float opacity);
+
+void   graphic_window_focus_set         (void);
+
+void  *graphic_window_handle_get        (void);
+
+vec2_t graphic_window_scale_dpi_get     (void);
 
 /*
  * How many samples the window is actually using. One means no
@@ -121,24 +173,58 @@ int graphic_screen_height_get(void);
 int graphic_render_width_get(void);
 int graphic_render_height_get(void);
 
-int graphic_monitor_current_get(void);
+int         graphic_monitor_count_get           (void);
+
+int         graphic_monitor_current_get         (void);
+
+vec2_t      graphic_monitor_position_get        (int monitor);
+
+int         graphic_monitor_width_get           (int monitor);
+
+int         graphic_monitor_height_get          (int monitor);
+
+int         graphic_monitor_physical_width_get  (int monitor);
+
+int         graphic_monitor_physical_height_get (int monitor);
+
+int         graphic_monitor_refresh_rate_get    (int monitor);
+
+const char *graphic_monitor_name_get            (int monitor);
 
 /* ------------------------------------------------------------------ */
 /* events, cursor and time           (src/graphic_platform_glfw.c)    */
 /* ------------------------------------------------------------------ */
 
-void graphic_events_poll(void);
+void   graphic_events_poll           (void);
+void   graphic_event_waiting_enable  (void); /* block until input */
+void   graphic_event_waiting_disable (void);
+void   graphic_cursor_show           (void);
+void   graphic_cursor_hide           (void);
+bool   graphic_cursor_is_hidden      (void);
+void   graphic_cursor_enable         (void);
+void   graphic_cursor_disable        (void);
+bool   graphic_cursor_is_on_screen   (void);
+double graphic_time_get              (void); /* seconds since init */
+void   graphic_time_wait             (double seconds);
 
-void graphic_cursor_show(void);
-void graphic_cursor_hide(void);
-bool graphic_cursor_is_hidden(void);
-void graphic_cursor_enable(void);
-void graphic_cursor_disable(void);
-bool graphic_cursor_is_on_screen(void);
+/* ------------------------------------------------------------------ */
+/* clipboard and dropped files       (src/graphic_platform_glfw.c)    */
+/* ------------------------------------------------------------------ */
 
-double graphic_time_get(void);
+#define GRAPHIC_MAX_DROPPED_FILES    512
 
-void graphic_time_wait(double seconds);
+typedef struct graphic_file_path_list {
+    unsigned int capacity;
+    unsigned int count;
+    char       **paths;
+} graphic_file_path_list_t;
+
+void                     graphic_clipboard_text_set  (const char *text);
+const char              *graphic_clipboard_text_get  (void);
+graphic_image_t          graphic_clipboard_image_get (void);
+bool                     graphic_file_is_dropped     (void);
+graphic_file_path_list_t graphic_file_dropped_load   (void);
+void graphic_file_dropped_free(graphic_file_path_list_t files);
 
 /* ------------------------------------------------------------------ */
 /* frame lifecycle                   (src/graphic_core.c)             */
@@ -152,8 +238,17 @@ void graphic_drawing_end(void);
  * limiter. Call them yourself instead of it when you want full
  * control over the shape of the frame.
  */
-void graphic_screen_buffer_swap(void);   /* record, submit, present */
-void graphic_background_clear(graphic_color_t color);
+void graphic_screen_buffer_swap (void); /* record, submit, present */
+
+void graphic_background_clear   (graphic_color_t color);
+
+/*
+ * Reads the window back and writes it; the format follows the name.
+ * It ends the frame, so it goes after the last draw and before
+ * graphic_drawing_end().
+ */
+void graphic_screenshot         (const char *file_name);
+
 
 void graphic_mode2d_begin(graphic_camera2d_t camera);
 void graphic_mode2d_end(void);
