@@ -62,6 +62,11 @@ typedef struct ray {
     vec3_t direction;        /* normalised */
 } ray_t;
 
+typedef struct bounding_box {
+    vec3_t min;
+    vec3_t max;
+} bounding_box_t;
+
 /* ------------------------------------------------------------------ */
 /* vec2                                                               */
 /* ------------------------------------------------------------------ */

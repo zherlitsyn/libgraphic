@@ -307,6 +307,123 @@ void graphic_draw_poly_lines_ex(vec2_t          center,
                                 graphic_color_t color);
 
 /* ------------------------------------------------------------------ */
+/* three dimensional shapes            (src/graphic_draw3d.c)          */
+/*                                                                     */
+/* Built from the same immediate mode calls as the 2D shapes, so they  */
+/* batch together and cost no extra submit. Meant for scaffolding a    */
+/* scene: axes, bounds, a grid, a probe volume.                        */
+/* ------------------------------------------------------------------ */
+
+void graphic_draw_line3d            (vec3_t          start,
+                                     vec3_t          end,
+                                     graphic_color_t color);
+
+void graphic_draw_point3d           (vec3_t position, graphic_color_t color);
+
+void graphic_draw_circle3d          (vec3_t          center,
+                                     float           radius,
+                                     vec3_t          rotation_axis,
+                                     float           rotation_angle,
+                                     graphic_color_t color);
+
+void graphic_draw_triangle3d        (vec3_t          v1,
+                                     vec3_t          v2,
+                                     vec3_t          v3,
+                                     graphic_color_t color);
+
+void graphic_draw_triangle_strip3d  (const vec3_t   *points,
+                                     int             point_count,
+                                     graphic_color_t color);
+
+void graphic_draw_cube              (vec3_t          position,
+                                     float           width,
+                                     float           height,
+                                     float           length,
+                                     graphic_color_t color);
+
+void graphic_draw_cube_v            (vec3_t          position,
+                                     vec3_t          size,
+                                     graphic_color_t color);
+
+void graphic_draw_cube_wires        (vec3_t          position,
+                                     float           width,
+                                     float           height,
+                                     float           length,
+                                     graphic_color_t color);
+
+void graphic_draw_cube_wires_v      (vec3_t          position,
+                                     vec3_t          size,
+                                     graphic_color_t color);
+
+void graphic_draw_sphere            (vec3_t          center,
+                                     float           radius,
+                                     graphic_color_t color);
+
+void graphic_draw_sphere_ex         (vec3_t          center,
+                                     float           radius,
+                                     int             rings,
+                                     int             slices,
+                                     graphic_color_t color);
+
+void graphic_draw_sphere_wires      (vec3_t          center,
+                                     float           radius,
+                                     int             rings,
+                                     int             slices,
+                                     graphic_color_t color);
+
+void graphic_draw_cylinder          (vec3_t          position,
+                                     float           radius_top,
+                                     float           radius_bottom,
+                                     float           height,
+                                     int             slices,
+                                     graphic_color_t color);
+
+void graphic_draw_cylinder_ex       (vec3_t          start,
+                                     vec3_t          end,
+                                     float           start_radius,
+                                     float           end_radius,
+                                     int             sides,
+                                     graphic_color_t color);
+
+void graphic_draw_cylinder_wires    (vec3_t          position,
+                                     float           radius_top,
+                                     float           radius_bottom,
+                                     float           height,
+                                     int             slices,
+                                     graphic_color_t color);
+
+void graphic_draw_cylinder_wires_ex (vec3_t          start,
+                                     vec3_t          end,
+                                     float           start_radius,
+                                     float           end_radius,
+                                     int             sides,
+                                     graphic_color_t color);
+
+void graphic_draw_capsule           (vec3_t          start,
+                                     vec3_t          end,
+                                     float           radius,
+                                     int             slices,
+                                     int             rings,
+                                     graphic_color_t color);
+
+void graphic_draw_capsule_wires     (vec3_t          start,
+                                     vec3_t          end,
+                                     float           radius,
+                                     int             slices,
+                                     int             rings,
+                                     graphic_color_t color);
+
+void graphic_draw_plane             (vec3_t          center,
+                                     vec2_t          size,
+                                     graphic_color_t color);
+
+void graphic_draw_ray               (ray_t ray, graphic_color_t color);
+
+void graphic_draw_grid              (int slices, float spacing);
+
+void graphic_draw_bounding_box      (bounding_box_t box, graphic_color_t color);
+
+/* ------------------------------------------------------------------ */
 /* text                                                               */
 /* ------------------------------------------------------------------ */
 
